@@ -48,6 +48,11 @@
 // --------------------------------------------------------
 // Preferences keys
 // --------------------------------------------------------
+#if defined(M5STICKC_PLUS_PDM) && M5STICKC_PLUS_PDM
+static constexpr AudioProfile DEFAULT_AUDIO_PROFILE = AUDIO_PROFILE_STABILITY_24K;
+#else
+static constexpr AudioProfile DEFAULT_AUDIO_PROFILE = AUDIO_PROFILE_QUALITY_48K;
+#endif
 static const char* const RT_NS               = "runtime";
 static const char* const KEY_WIFI_TX_POWER   = "wifi_tx_dbm";
 static const char* const KEY_HPF_ENABLED     = "hpf_en";
@@ -63,7 +68,7 @@ RuntimeSettings g_runtime_settings = {
     .hpf_enabled       = (HPF_ENABLE != 0),
     .hpf_cutoff_hz     = (int16_t)HPF_CUTOFF_HZ,
     .convert_shift     = (int8_t)CONVERT_SHIFT,
-    .audio_profile     = AUDIO_PROFILE_QUALITY_48K,
+    .audio_profile     = DEFAULT_AUDIO_PROFILE,
 };
 
 // --------------------------------------------------------
@@ -129,11 +134,11 @@ void runtimeSettings_load() {
     }
 
     if (rt.isKey(KEY_AUDIO_PROFILE)) {
-        int v = (int)rt.getUChar(KEY_AUDIO_PROFILE, (uint8_t)AUDIO_PROFILE_QUALITY_48K);
+        int v = (int)rt.getUChar(KEY_AUDIO_PROFILE, (uint8_t)DEFAULT_AUDIO_PROFILE);
         if (runtimeSettings_validateAudioProfile(v)) {
             g_runtime_settings.audio_profile = (AudioProfile)v;
         } else {
-            LOGW("Stored audio_profile=%d invalid; using default (quality_48k)\n", v);
+            LOGW("Stored audio_profile=%d invalid; using default %s\n", v, audioProfile_name(DEFAULT_AUDIO_PROFILE));
         }
     }
 
