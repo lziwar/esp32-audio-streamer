@@ -84,8 +84,8 @@ default if no -e option is passed.
 ## Latency and security
 
 The browser monitor offers 80, 170 (default), or 500 ms maximum server
-audio backlog. Changes apply immediately on the server and reset when
-rebooted. Start the browser listener again after applying a preset.
+audio backlog. Changes apply immediately on the server and persist after
+rebooting on the reliability branch. Start the browser listener again after applying a preset.
 The browser maintains a separate bounded jitter buffer; actual acoustic
 latency also depends on network and playback buffering. Slow listeners
 skip old samples independently; skipped-sample counts are not I2S errors.
@@ -93,7 +93,7 @@ TCP may introduce additional buffering. The browser audio implementation
 uses ScriptProcessor, so background/tab throttling or browser policy
 may affect playback.
 
-Optional Basic authentication is disabled by default. To enable it,
+Optional Basic authentication is disabled by default. On the reliability branch, use Device configuration in the monitor, save a password and reboot. Alternatively,
 add the following to your untracked `local_env.ini` and rebuild:
 
 ```ini
@@ -110,7 +110,7 @@ a trusted LAN or VPN, never public port forwarding. Flashing normally
 preserves saved Wi-Fi settings. The legacy dashboard remains available
 at /dashboard for diagnostics.
 
-## Hardware acceptance tests (new revision not yet performed)
+## Hardware acceptance tests (reliability revision not yet performed)
 
 - Read serial output: look for `[PMIC] AXP192 microphone rail enabled`,
   successful I2S init at 24 kHz/16-bit, ring buffer allocation, and IP.
@@ -151,3 +151,5 @@ The initial port successfully streamed HTTP audio from the user's real
 M5StickC Plus. The new concurrent-streaming implementation, browser
 latency, display and authentication require physical-device acceptance
 testing. Static RAM figures exclude allocations at runtime.
+
+See [reliability branch notes and hardware acceptance tests](reliability.md).

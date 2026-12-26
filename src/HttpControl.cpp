@@ -792,8 +792,8 @@ static void handleApiReboot(WebServer& server) {
 // --------------------------------------------------------
 void httpControl_registerRoutes(WebServer& server) {
     // Collect custom headers that WebServer needs to parse
-    static const char* CUSTOM_HEADERS[] = {"X-ESP32MIC-CSRF"};
-    server.collectHeaders(CUSTOM_HEADERS, 1);
+    static const char* CUSTOM_HEADERS[] = {"X-ESP32MIC-CSRF","X-Firmware-Size"};
+    server.collectHeaders(CUSTOM_HEADERS, 2);
 
     // Use lambdas to capture the server reference into the zero-arg handlers
     server.on("/api/status",       HTTP_GET,  [&server]() { if(streamAuthWeb(server)) handleApiStatus(server);      });
@@ -828,7 +828,7 @@ void httpControl_registerRoutes(WebServer& server) {
         if(!csrfOk(server)){rejectCsrf(server);return;}
         int ms=server.arg("ms").toInt();
         if(ms!=80 && ms!=170 && ms!=500){server.send(400,"application/json","{\"error\":\"invalid latency\"}");return;}
-        streamServer_setLatency((uint16_t)ms);
+        if(!streamServer_setLatency((uint16_t)ms)){server.send(500,"application/json","{\"error\":\"could not save latency\"}");return;}
         server.send(200,"application/json","{\"ok\":true}");
     });
 

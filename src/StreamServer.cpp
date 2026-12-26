@@ -9,8 +9,10 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <Preferences.h>
 #include <WebServer.h>
 #include "StreamAuth.h"
+#include "StreamPackets.h"
 #include "mbedtls/sha1.h"
 #include <lwip/sockets.h>
 #include <errno.h>
@@ -207,12 +209,14 @@ static constexpr int HTTP_SLOTS=3, TOTAL_SLOTS=4;
 struct Session {
     bool active=false, stop=false;
     StreamTransport transport=STREAM_TRANSPORT_NONE;
-    uint32_t id=0, started=0, tx=0, skipped=0;
+    uint32_t id=0, started=0;
+    uint64_t tx=0, skipped=0;
     uint32_t ip=0;
 };
 static Session s_sessions[TOTAL_SLOTS];
 static uint32_t s_nextId=0;
 static uint16_t s_lagMs=170;
+static constexpr size_t SEND_FRAMES=512;
 static portMUX_TYPE s_sessionLock=portMUX_INITIALIZER_UNLOCKED;
 static void refreshActiveLocked() {
     int count=0; StreamTransport transport=STREAM_TRANSPORT_NONE;
@@ -249,7 +253,7 @@ static bool sessionStopped(int i) {
 }
 static void sessionProgress(int i, uint32_t bytes, uint64_t skipped) {
     portENTER_CRITICAL(&s_sessionLock);
-    s_sessions[i].tx+=bytes; s_sessions[i].skipped+=(uint32_t)skipped;
+    s_sessions[i].tx+=bytes; s_sessions[i].skipped+=skipped;
     g_stream_tx_bytes+=bytes;
     portEXIT_CRITICAL(&s_sessionLock);
 }
@@ -258,6 +262,11 @@ static uint16_t lagMs() {
 }
 bool streamServer_setLatency(uint16_t ms) {
     if(ms!=80 && ms!=170 && ms!=500) return false;
+    Preferences prefs;
+    if(!prefs.begin("mic_stream",false)) return false;
+    bool ok=prefs.putUShort("latency",ms)==sizeof(uint16_t);
+    prefs.end();
+    if(!ok) return false;
     portENTER_CRITICAL(&s_sessionLock); s_lagMs=ms; portEXIT_CRITICAL(&s_sessionLock); return true;
 }
 static void finishSession(int i, StreamDisconnectReason reason) {
@@ -282,6 +291,7 @@ bool streamServer_disconnect(uint32_t id) {
     for(auto& s:s_sessions) if(s.active && (!id||s.id==id)) { s.stop=true; found=true; }
     portEXIT_CRITICAL(&s_sessionLock); return found;
 }
+static String decimal64(uint64_t value){char b[24];snprintf(b,sizeof(b),"%llu",(unsigned long long)value);return String(b);}
 String streamServer_clientsJson() {
     Session copy[TOTAL_SLOTS]; uint16_t latency;
     portENTER_CRITICAL(&s_sessionLock);
@@ -292,7 +302,7 @@ String streamServer_clientsJson() {
     for(auto& s:copy) if(s.active) {
         if(!first) out+=",";
         first=false;
-        out+="{\"id\":"+String(s.id)+",\"ip\":\""+IPAddress(s.ip).toString()+"\",\"protocol\":\""+streamServer_transportName(s.transport)+"\",\"seconds\":"+String((millis()-s.started)/1000)+",\"bytes\":"+String(s.tx)+",\"skipped_samples\":"+String(s.skipped)+"}";
+        out+="{\"id\":"+String(s.id)+",\"ip\":\""+IPAddress(s.ip).toString()+"\",\"protocol\":\""+streamServer_transportName(s.transport)+"\",\"seconds\":"+String((millis()-s.started)/1000)+",\"bytes\":"+decimal64(s.tx)+",\"skipped_samples\":"+decimal64(s.skipped)+"}";
     }
     out+="]}"; return out;
 }
@@ -339,14 +349,14 @@ static void httpWorker(void* arg) {
     StreamDisconnectReason reason=STREAM_DISC_CLIENT_CLOSED;
     uint64_t cursor=audioPipeline_liveCursor();
     uint32_t lastAudio=millis();
-    int16_t pcm[256];
+    int16_t pcm[SEND_FRAMES];
     bool ok=true;
     if(wav) {uint8_t hdr[44];makeWav(hdr,audioPipeline_getActiveSampleRateHz());ok=writeBounded(client,hdr,sizeof(hdr),slot);}
     while(ok && client.connected() && !sessionStopped(slot)) {
         if(WiFi.status()!=WL_CONNECTED) {reason=STREAM_DISC_WIFI_LOST;break;}
         // Browser WebSocket is receive-only; a client control frame terminates it.
         if(ws && client.available()) break;
-        uint64_t skipped=0; size_t n=audioPipeline_read(cursor,pcm,256,lagMs(),skipped);
+        uint64_t skipped=0; size_t n=audioPipeline_read(cursor,pcm,SEND_FRAMES,lagMs(),skipped);
         if(!n) {
             if(millis()-lastAudio>3000) {reason=STREAM_DISC_IDLE_TIMEOUT;break;}
             delay(3);continue;
@@ -354,11 +364,10 @@ static void httpWorker(void* arg) {
         lastAudio=millis(); size_t bytes=n*2;
         if(raw) for(size_t i=0;i<n;++i){uint16_t v=pcm[i];pcm[i]=(int16_t)((v<<8)|(v>>8));}
         if(ws) {
-            uint8_t h[4]={0x82,126,(uint8_t)(bytes>>8),(uint8_t)bytes};
-            if(bytes<126){h[1]=(uint8_t)bytes;ok=writeBounded(client,h,2,slot);}
-            else ok=writeBounded(client,h,4,slot);
-        }
-        if(ok) ok=writeBounded(client,(const uint8_t*)pcm,bytes,slot);
+            uint8_t packet[4+2*SEND_FRAMES];
+            size_t len=pcmWebSocketPacket(packet,sizeof(packet),pcm,n);
+            ok=len&&writeBounded(client,packet,len,slot);
+        } else ok=writeBounded(client,(const uint8_t*)pcm,bytes,slot);
         if(ok) sessionProgress(slot,bytes,skipped);
         else {reason=STREAM_DISC_WRITE_STALL;break;}
         delay(1);
@@ -401,7 +410,7 @@ static void acceptHttp(WiFiClient& c) {
     c.setNoDelay(true);
     if(!writeText(c,response,slot)){c.stop();finishSession(slot,STREAM_DISC_WRITE_STALL);return;}
     HttpJob* job=new(std::nothrow) HttpJob{c,slot,wav,ws,raw};
-    if(!job || xTaskCreatePinnedToCore(httpWorker,"http_audio",4096,job,4,nullptr,STREAM_TASK_CORE)!=pdPASS) {
+    if(!job || xTaskCreatePinnedToCore(httpWorker,"http_audio",6144,job,4,nullptr,STREAM_TASK_CORE)!=pdPASS) {
         delete job;c.stop();finishSession(slot,STREAM_DISC_AUDIO_UNAVAILABLE);
     }
 }
@@ -468,47 +477,14 @@ static String rtsp_extractMethod(const char* req) {
 }
 
 // Send an RTSP RTP/AVP/TCP interleaved packet wrapping L16 PCM.
-// The PCM data pointed to by `chunk` is byte-swapped in place (big-endian
-// for network) then restored; caller must not use `chunk` after this call
-// returns until the buffer is re-acquired from the ring buffer anyway.
+// Serialize the complete interleaved RTP packet in network byte order.
 static bool rtsp_sendRtpPacket(WiFiClient& client,
                                 int16_t* chunk, size_t frames,
                                 uint16_t& seqno, uint32_t& timestamp,
                                 uint32_t ssrc) {
-    const uint16_t payloadBytes = (uint16_t)(frames * sizeof(int16_t));
-    const uint16_t rtpLen       = (uint16_t)(12 + payloadBytes);
-
-    // RTSP interleaved framing: '$' channel(0) length(2 bytes big-endian)
-    uint8_t framing[4];
-    framing[0] = 0x24;
-    framing[1] = 0x00;
-    framing[2] = (uint8_t)((rtpLen >> 8) & 0xFF);
-    framing[3] = (uint8_t)(rtpLen & 0xFF);
-
-    // RTP header (RFC 3550)
-    uint8_t hdr[12];
-    hdr[0] = 0x80;           // V=2 P=0 X=0 CC=0
-    hdr[1] = 96;             // M=0 PT=96 (dynamic, L16)
-    hdr[2] = (uint8_t)((seqno >> 8) & 0xFF);
-    hdr[3] = (uint8_t)(seqno & 0xFF);
-    hdr[4] = (uint8_t)((timestamp >> 24) & 0xFF);
-    hdr[5] = (uint8_t)((timestamp >> 16) & 0xFF);
-    hdr[6] = (uint8_t)((timestamp >> 8) & 0xFF);
-    hdr[7] = (uint8_t)(timestamp & 0xFF);
-    hdr[8]  = (uint8_t)((ssrc >> 24) & 0xFF);
-    hdr[9]  = (uint8_t)((ssrc >> 16) & 0xFF);
-    hdr[10] = (uint8_t)((ssrc >> 8) & 0xFF);
-    hdr[11] = (uint8_t)(ssrc & 0xFF);
-
-    // L16 requires big-endian samples; swap in place.
-    for (size_t i = 0; i < frames; ++i) {
-        uint16_t s = (uint16_t)chunk[i];
-        chunk[i] = (int16_t)((s << 8) | (s >> 8));
-    }
-
-    bool ok = rtsp_writeAll(client, framing, sizeof(framing)) &&
-              rtsp_writeAll(client, hdr, sizeof(hdr)) &&
-              rtsp_writeAll(client, (const uint8_t*)chunk, payloadBytes);
+    uint8_t packet[16+2*SEND_FRAMES];
+    size_t len=pcmRtpPacket(packet,sizeof(packet),chunk,frames,seqno,timestamp,ssrc);
+    bool ok=len&&rtsp_writeAll(client,packet,len);
 
     seqno++;
     timestamp += (uint32_t)frames;
@@ -519,43 +495,6 @@ static bool rtsp_isMethodStart(uint8_t b) {
     return b == 'O' || b == 'D' || b == 'S' || b == 'P' || b == 'T' || b == 'G';
 }
 
-// Consume one RTSP interleaved binary frame sent by the client (usually RTCP on
-// channel 1).  RTSP/TCP carries these as '$', channel, length_hi, length_lo,
-// payload.  They are not RTSP text and must not be appended to parseBuf.
-static bool rtsp_discardClientInterleavedFrame(WiFiClient& client) {
-    if (client.available() < 4) return false;
-    if (client.peek() != '$') return false;
-
-    uint8_t hdr[4];
-    for (size_t i = 0; i < sizeof(hdr); ++i) {
-        int b = client.read();
-        if (b < 0) return false;
-        hdr[i] = (uint8_t)b;
-    }
-    uint16_t len = ((uint16_t)hdr[2] << 8) | hdr[3];
-    uint16_t remaining = len;
-    uint8_t scratch[64];
-    uint32_t start = (uint32_t)millis();
-    while (remaining > 0 && client.connected()) {
-        int avail = client.available();
-        if (avail <= 0) {
-            if (((uint32_t)millis() - start) > 1000) return false;
-            delay(1);
-            continue;
-        }
-        size_t n = (size_t)avail;
-        if (n > sizeof(scratch)) n = sizeof(scratch);
-        if (n > remaining) n = remaining;
-        int got = client.read(scratch, n);
-        if (got <= 0) return false;
-        remaining -= (uint16_t)got;
-        yield();
-    }
-    LOGD("RTSP: discarded client interleaved frame ch=%u len=%u\n",
-         (unsigned)hdr[1], (unsigned)len);
-    return true;
-}
-
 // Handle one complete RTSP request block.  Returns true as long as the
 // session should continue; false on TEARDOWN or unrecoverable error.
 static bool rtsp_handleRequest(WiFiClient& client,
@@ -563,19 +502,21 @@ static bool rtsp_handleRequest(WiFiClient& client,
                                const char* deviceIp,
                                String& sessionId,
                                bool& playing) {
+    String reply; reply.reserve(512);
+
     String cseq = rtsp_extractCSeq(req);
     String method = rtsp_extractMethod(req);
     LOGI("RTSP request: %s CSeq=%s\n", method.c_str(), cseq.c_str());
 
     if(!streamAuthHeader(rtsp_extractHeader(req,"Authorization"))) {
-        client.print("RTSP/1.0 401 Unauthorized\r\nCSeq: "+cseq+"\r\nWWW-Authenticate: Basic realm=\"ESP32 microphone\"\r\n\r\n");
-        return true;
+        reply.concat("RTSP/1.0 401 Unauthorized\r\nCSeq: "+cseq+"\r\nWWW-Authenticate: Basic realm=\"ESP32 microphone\"\r\n\r\n");
+        return reply.isEmpty() || writeText(client,reply,HTTP_SLOTS);
     }
 
     if (strncmp(req, "OPTIONS", 7) == 0) {
-        client.print("RTSP/1.0 200 OK\r\n");
-        client.print("CSeq: "); client.print(cseq); client.print("\r\n");
-        client.print("Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER\r\n\r\n");
+        reply.concat("RTSP/1.0 200 OK\r\n");
+        reply.concat("CSeq: "); reply.concat(cseq); reply.concat("\r\n");
+        reply.concat("Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER\r\n\r\n");
 
     } else if (strncmp(req, "DESCRIBE", 8) == 0) {
         uint32_t sr = (uint32_t)audioPipeline_getActiveSampleRateHz();
@@ -594,12 +535,12 @@ static bool rtsp_handleRequest(WiFiClient& client,
         String contentBase = "rtsp://";
         contentBase += deviceIp; contentBase += ":"; contentBase += RTSP_PORT; contentBase += "/audio/";
 
-        client.print("RTSP/1.0 200 OK\r\n");
-        client.print("CSeq: "); client.print(cseq); client.print("\r\n");
-        client.print("Content-Type: application/sdp\r\n");
-        client.print("Content-Base: "); client.print(contentBase); client.print("\r\n");
-        client.print("Content-Length: "); client.print((uint32_t)sdp.length()); client.print("\r\n\r\n");
-        client.print(sdp);
+        reply.concat("RTSP/1.0 200 OK\r\n");
+        reply.concat("CSeq: "); reply.concat(cseq); reply.concat("\r\n");
+        reply.concat("Content-Type: application/sdp\r\n");
+        reply.concat("Content-Base: "); reply.concat(contentBase); reply.concat("\r\n");
+        reply.concat("Content-Length: "); reply.concat((uint32_t)sdp.length()); reply.concat("\r\n\r\n");
+        reply.concat(sdp);
 
     } else if (strncmp(req, "SETUP", 5) == 0) {
         String transport = rtsp_extractHeader(req, "Transport");
@@ -610,11 +551,11 @@ static bool rtsp_handleRequest(WiFiClient& client,
         const bool wantsTcp = transport_lc.indexOf("rtp/avp/tcp") >= 0 ||
                               transport_lc.indexOf("interleaved=") >= 0;
         if (!wantsTcp) {
-            client.print("RTSP/1.0 461 Unsupported Transport\r\n");
-            client.print("CSeq: "); client.print(cseq); client.print("\r\n");
-            client.print("Connection: close\r\n\r\n");
+            reply.concat("RTSP/1.0 461 Unsupported Transport\r\n");
+            reply.concat("CSeq: "); reply.concat(cseq); reply.concat("\r\n");
+            reply.concat("Connection: close\r\n\r\n");
             LOGW("RTSP SETUP rejected: client did not request RTP/AVP/TCP interleaved\n");
-            return false;
+            if(!reply.isEmpty()) writeText(client,reply,HTTP_SLOTS); return false;
         }
 
         // Generate a session ID for this client.
@@ -622,53 +563,53 @@ static bool rtsp_handleRequest(WiFiClient& client,
         snprintf(sid, sizeof(sid), "%09lu", (unsigned long)random(100000000L, 999999999L));
         sessionId = String(sid);
 
-        client.print("RTSP/1.0 200 OK\r\n");
-        client.print("CSeq: "); client.print(cseq); client.print("\r\n");
-        client.print("Session: "); client.print(sessionId); client.print(";timeout=60\r\n");
-        client.print("Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n");
+        reply.concat("RTSP/1.0 200 OK\r\n");
+        reply.concat("CSeq: "); reply.concat(cseq); reply.concat("\r\n");
+        reply.concat("Session: "); reply.concat(sessionId); reply.concat(";timeout=60\r\n");
+        reply.concat("Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n");
 
     } else if (strncmp(req, "PLAY", 4) == 0) {
         if (!sessionId.length()) {
-            client.print("RTSP/1.0 454 Session Not Found\r\n");
-            client.print("CSeq: "); client.print(cseq); client.print("\r\n\r\n");
-            return false;
+            reply.concat("RTSP/1.0 454 Session Not Found\r\n");
+            reply.concat("CSeq: "); reply.concat(cseq); reply.concat("\r\n\r\n");
+            if(!reply.isEmpty()) writeText(client,reply,HTTP_SLOTS); return false;
         }
-        client.print("RTSP/1.0 200 OK\r\n");
-        client.print("CSeq: "); client.print(cseq); client.print("\r\n");
-        client.print("Session: "); client.print(sessionId); client.print("\r\n");
-        client.print("Range: npt=0.000-\r\n");
+        reply.concat("RTSP/1.0 200 OK\r\n");
+        reply.concat("CSeq: "); reply.concat(cseq); reply.concat("\r\n");
+        reply.concat("Session: "); reply.concat(sessionId); reply.concat("\r\n");
+        reply.concat("Range: npt=0.000-\r\n");
         // RFC 2326 §12.33: RTP-Info is required in PLAY responses so clients
         // (e.g. VLC) know the initial RTP sequence number and timestamp.
-        client.print("RTP-Info: url=rtsp://");
-        client.print(deviceIp);
-        client.print(":"); client.print(RTSP_PORT);
-        client.print("/audio/track1;seq=0;rtptime=0\r\n\r\n");
+        reply.concat("RTP-Info: url=rtsp://");
+        reply.concat(deviceIp);
+        reply.concat(":"); reply.concat(RTSP_PORT);
+        reply.concat("/audio/track1;seq=0;rtptime=0\r\n\r\n");
         playing = true;
         g_rtsp_streaming = true;
         LOGI("RTSP PLAY: client=%s session=%s\n",
              client.remoteIP().toString().c_str(), sessionId.c_str());
 
     } else if (strncmp(req, "TEARDOWN", 8) == 0) {
-        client.print("RTSP/1.0 200 OK\r\n");
-        client.print("CSeq: "); client.print(cseq); client.print("\r\n");
-        client.print("Session: "); client.print(sessionId); client.print("\r\n\r\n");
+        reply.concat("RTSP/1.0 200 OK\r\n");
+        reply.concat("CSeq: "); reply.concat(cseq); reply.concat("\r\n");
+        reply.concat("Session: "); reply.concat(sessionId); reply.concat("\r\n\r\n");
         playing = false;
         g_rtsp_streaming = false;
         LOGI("RTSP TEARDOWN: client=%s\n", client.remoteIP().toString().c_str());
-        return false;  // session done
+        if(!reply.isEmpty()) writeText(client,reply,HTTP_SLOTS); return false;  // session done
 
     } else if (strncmp(req, "GET_PARAMETER", 13) == 0) {
         // Many clients send this as a keep-alive.
-        client.print("RTSP/1.0 200 OK\r\n");
-        client.print("CSeq: "); client.print(cseq); client.print("\r\n\r\n");
+        reply.concat("RTSP/1.0 200 OK\r\n");
+        reply.concat("CSeq: "); reply.concat(cseq); reply.concat("\r\n\r\n");
 
     } else {
-        client.print("RTSP/1.0 501 Not Implemented\r\n");
-        client.print("CSeq: "); client.print(cseq); client.print("\r\n\r\n");
+        reply.concat("RTSP/1.0 501 Not Implemented\r\n");
+        reply.concat("CSeq: "); reply.concat(cseq); reply.concat("\r\n\r\n");
         LOGW("RTSP unknown method from %s\n", client.remoteIP().toString().c_str());
     }
 
-    return true;  // session continues
+    return reply.isEmpty() || writeText(client,reply,HTTP_SLOTS);  // session continues
 }
 
 // ------------------------------------------------------------
@@ -705,7 +646,7 @@ void streamServer_rtspTaskBody(void* /*arg*/) {
         uint64_t cursor=audioPipeline_liveCursor();
         uint32_t lastAudio=millis();
         StreamDisconnectReason reason=STREAM_DISC_CLIENT_CLOSED;
-        int16_t pcm[256];
+        int16_t pcm[SEND_FRAMES];
 
         char deviceIp[16] = "";
         {
@@ -723,6 +664,8 @@ void streamServer_rtspTaskBody(void* /*arg*/) {
         const uint32_t rtpSSRC = 0x45535033UL;  // "ESP3"
 
         int    parseBufPos  = 0;
+        uint16_t rtcpRemaining=0;
+        uint32_t rtcpStarted=0;
         uint32_t lastActivity = (uint32_t)millis();
 
         String clientIp = client.remoteIP().toString();
@@ -746,28 +689,42 @@ void streamServer_rtspTaskBody(void* /*arg*/) {
             // RTSP/TCP can also carry client->server interleaved binary frames
             // (typically RTCP receiver reports).  Keep those out of the text
             // request parser or they can be mistaken for malformed RTSP.
-            while (client.connected() && client.available() && parseBufPos < (int)sizeof(parseBuf) - 1) {
+            int rxBudget=2048;
+            while (rxBudget>0 && client.connected() && client.available() && parseBufPos < (int)sizeof(parseBuf) - 1 && !sessionStopped(slot)) {
                 int next = client.peek();
                 if (next < 0) break;
 
+                if(rtcpRemaining){
+                    uint8_t discard[128];
+                    size_t n=min((size_t)client.available(),min(sizeof(discard),(size_t)rtcpRemaining));
+                    int got=client.read(discard,n);
+                    if(got<=0)break;
+                    rtcpRemaining-=got;rxBudget-=got;
+                    lastActivity=millis();
+                    continue;
+                }
                 if (parseBufPos == 0 && next == '$') {
-                    if (!rtsp_discardClientInterleavedFrame(client)) break;
-                    lastActivity = (uint32_t)millis();
+                    // Partial RTCP headers/payloads must not stall audio.
+                    if(client.available()<4)break;
+                    uint8_t hdr[4];if(client.read(hdr,4)!=4){sessionOk=false;break;}
+                    rtcpRemaining=(uint16_t(hdr[2])<<8)|hdr[3];rtcpStarted=millis();rxBudget-=4;
+                    if(rtcpRemaining>8192){sessionOk=false;break;}
                     continue;
                 }
 
                 if (parseBufPos == 0 && !rtsp_isMethodStart((uint8_t)next)) {
                     // Drop noise defensively until a plausible RTSP method
                     // starts.  This also recovers from partial binary garbage.
-                    (void)client.read();
+                    (void)client.read();--rxBudget;
                     lastActivity = (uint32_t)millis();
                     continue;
                 }
 
-                parseBuf[parseBufPos++] = (uint8_t)client.read();
+                parseBuf[parseBufPos++] = (uint8_t)client.read();--rxBudget;
                 lastActivity = (uint32_t)millis();
             }
 
+            if(!sessionOk||sessionStopped(slot)||(rtcpRemaining&&millis()-rtcpStarted>2000))break;
             // Look for end of RTSP header block (\r\n\r\n)
             parseBuf[parseBufPos] = '\0';
             char* endHdr = strstr((char*)parseBuf, "\r\n\r\n");
@@ -809,7 +766,7 @@ void streamServer_rtspTaskBody(void* /*arg*/) {
             }
 
             uint64_t skipped=0;
-            size_t frames=audioPipeline_read(cursor,pcm,256,lagMs(),skipped);
+            size_t frames=audioPipeline_read(cursor,pcm,SEND_FRAMES,lagMs(),skipped);
             if(!frames){if(millis()-lastAudio>3000){reason=STREAM_DISC_IDLE_TIMEOUT;break;}delay(3);continue;}
             lastAudio=millis();
             // The RTP timestamp advances over discarded stale samples.
@@ -833,6 +790,11 @@ void streamServer_rtspTaskBody(void* /*arg*/) {
 // Public init (called from setup())
 // ------------------------------------------------------------
 bool streamServer_init() {
+    Preferences prefs;
+    if(prefs.begin("mic_stream",true)) {
+        uint16_t saved=prefs.getUShort("latency",170);prefs.end();
+        if(saved==80||saved==170||saved==500) s_lagMs=saved;
+    }
     if (!g_i2s_ok || !g_rb_ok) {
         LOGW("Audio pipeline not ready; stream server will respond with 503\n");
         // Still start the server so clients get a proper error instead of a

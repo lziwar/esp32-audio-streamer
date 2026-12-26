@@ -1,3 +1,4 @@
+#include "DeviceSettings.h"
 // NetworkManager.cpp — lightweight Wi-Fi onboarding/management foundation.
 
 #include "NetworkManager.h"
@@ -245,6 +246,7 @@ static void startStaConnect() {
     if (!s_has_credentials) return;
 
     WiFi.mode(s_setup_ap_active ? WIFI_AP_STA : WIFI_STA);
+    WiFi.setHostname(deviceSettings_hostname());
     WiFi.setSleep(false);
     runtimeSettings_applyWifiTxPower();
 
@@ -268,6 +270,7 @@ static bool waitForStaConnected(uint32_t timeout_ms) {
 
 static bool connectStaBlocking(const String& ssid, const String& pass, uint32_t timeout_ms) {
     WiFi.mode(WIFI_STA);
+    WiFi.setHostname(deviceSettings_hostname());
     WiFi.setSleep(false);
     runtimeSettings_applyWifiTxPower();
     LOGI("boot STA connect to SSID='%s' (timeout %lu ms)\n",

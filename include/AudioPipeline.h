@@ -17,6 +17,9 @@ struct AudioMetrics {
     uint32_t clip_count;        // cumulative samples at ±32767
     bool     clipped_last_block;// true if any clip occurred in the most-recent chunk
     uint32_t i2s_error_count;   // cumulative i2s_read() failures
+    uint32_t rms_level;
+    uint32_t produced_samples;
+    uint32_t last_produced_ms;
     uint32_t rb_drop_count;     // samples skipped by lagging client cursors
 };
 

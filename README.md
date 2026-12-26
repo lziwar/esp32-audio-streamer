@@ -26,7 +26,9 @@ microphone rail on the original M5StickC Plus (not Plus2). HTTP WAV and
 RTSP/TCP are supported alongside a low-latency WebSocket listener. Up to
 three HTTP/WebSocket listeners and one RTSP session can run concurrently,
 with independent cursors and disconnect controls. See [build, flash and hardware test instructions](docs/m5stickc-plus.md).
-The initial PDM port played audio on hardware; the multi-client revision still needs hardware testing.
+The multi-client baseline was hardware-tested by the user; the reliability
+development branch adds persistence, diagnostics and experimental OTA. See
+[reliability development notes](docs/reliability.md) before testing.
 
 ## Hardware
 
