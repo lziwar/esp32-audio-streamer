@@ -19,6 +19,13 @@ Tested on a **Wemos D1 Mini32**. Other ESP32 boards should work if the I2S pins 
   - **Stability — 24 kHz**
 - Can optionally sleep at night and wake at civil dawn
 
+## M5StickC Plus (original)
+
+The `m5stickc_plus` build target uses the onboard PDM microphone and AXP192
+microphone rail on the original M5StickC Plus (not Plus2). HTTP WAV and
+RTSP/TCP are unchanged. See [build, flash and hardware test instructions](docs/m5stickc-plus.md).
+Physical hardware validation is pending.
+
 ## Hardware
 
 Default I2S wiring:
