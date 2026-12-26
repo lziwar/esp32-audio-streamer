@@ -18,6 +18,7 @@
 #include "StreamServer.h"
 #include "StreamAuth.h"
 #include "StickDisplay.h"
+#include "DeviceSettings.h"
 #include "RuntimeSettings.h"
 #include "NetworkManager.h"
 #include "LogBuffer.h"
@@ -455,6 +456,7 @@ void setup() {
     delay(200);
     LOG_NL();
     logbuf_init();
+    deviceSettings_begin();
     stickDisplay_begin();
     LOGI("Booting ESP32 Audio Streamer\n");
 
@@ -484,6 +486,7 @@ void setup() {
     server.on("/uptime", HTTP_GET, handleUptime_LegacyOnly);
     server.on("/status", HTTP_GET, handleStatus);
     httpControl_registerRoutes(server);
+    deviceSettings_registerRoutes(server);
     server.begin();
     LOGI("HTTP control server started on :%d\n", (int)SERVER_PORT);
 
@@ -502,12 +505,23 @@ void loop() {
     server.handleClient();
     stickDisplay_tick();
     networkManager_loop();
+    deviceSettings_tick(networkManager_staConnected());
 
     if (networkManager_staConnected()) {
         startNormalServicesOnce();
     }
 
     uint32_t now_ms = millis();
+    // Recover a failed capture task, not a quiet microphone. Never tear down
+    // history until all readers have acknowledged their stop request.
+    static uint32_t lastRecovery=0;
+    if(s_normal_services_started && networkManager_staConnected() &&
+       now_ms-lastRecovery>60000 &&
+       (!g_i2s_ok || !g_rb_ok || now_ms-audioPipeline_getMetrics().last_produced_ms>10000)){
+        lastRecovery=now_ms;LOGW("Audio capture watchdog: restarting pipeline\n");
+        if(streamServer_requestStopAndWait(2500)){audioPipeline_stop();audioPipeline_init();}
+        streamServer_resume();
+    }
     if (s_normal_services_started && networkManager_staConnected() &&
         now_ms - g_next_ntp_retry_ms > 60000) {
         g_next_ntp_retry_ms = now_ms;

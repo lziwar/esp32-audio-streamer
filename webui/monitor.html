@@ -5,20 +5,31 @@
 </style>
 <h1>IP Microphone <small id="ip"></small></h1>
 <nav><strong>Live</strong><a href="/audio">Audio settings</a><a href="/wifi">Wi-Fi</a><a href="#system">System</a><a href="/dashboard">Legacy dashboard</a></nav>
-<section><h2>Live listening</h2><div class="flex"><button id="listen" class="primary">Start listening</button><button id="stop" disabled>Stop</button><span id="player" class="status">Idle</span></div><p class="muted" id="format">Connecting…</p><label for="level">Microphone level</label><progress id="level" max="32767" value="0"></progress><div class="flex"><span id="db">−∞ dBFS</span><span id="gain"></span><span id="buffer"></span></div></section>
+<section><h2>Live listening</h2><div class="flex"><button id="listen" class="primary">Start listening</button><button id="stop" disabled>Stop</button><span id="player" class="status">Idle</span></div><p class="muted" id="format">Connecting…</p><label for="level">Microphone level</label><progress id="level" max="32767" value="0"></progress><div class="flex"><span id="db">−∞ dBFS</span><span id="gain"></span><span id="rms"></span><span id="buffer"></span></div></section>
 <section><h2>Streaming settings</h2><div class="flex"><label for="latency">Latency / maximum queued audio</label><select id="latency"><option value="80">Low latency · 80 ms</option><option value="170">Balanced · 170 ms</option><option value="500">Stability · 500 ms</option></select><button id="apply">Apply</button></div><p><span id="httpState"></span> · <span id="rtspState"></span></p><p>HTTP <code id="http"></code></p><p>RTSP <code id="rtsp"></code></p><p class="muted" id="auth"></p></section>
-<section><h2>Connected clients <span id="count"></span></h2><div id="clients"><table><thead><tr><th>IP address</th><th>Protocol</th><th>Duration</th><th>Audio bytes</th><th>Skipped samples</th><th></th></tr></thead><tbody id="rows"></tbody></table></div><p id="empty" class="muted">No clients connected.</p><button id="disconnect" class="danger">Disconnect all</button></section>
+<section><h2>Connected clients <span id="count"></span></h2><div id="clients"><table><thead><tr><th>IP address</th><th>Protocol</th><th>Duration</th><th>Audio bytes</th><th>Skipped samples</th><th>Delivery</th><th></th></tr></thead><tbody id="rows"></tbody></table></div><p id="empty" class="muted">No clients connected.</p><button id="disconnect" class="danger">Disconnect all</button></section>
 <section id="system"><h2>System</h2><p id="perf" class="muted">Loading diagnostics…</p><div class="flex"><button id="restart">Restart audio</button><button id="reboot" class="danger">Reboot device</button></div></section>
+<section><h2>Device configuration</h2><p id="battery"></p><p id="capture"></p><p id="mdns"></p><div class="flex"><label>Hostname <input id="hostname" maxlength="32"></label><label>Username <input id="username" value="admin" maxlength="32" autocomplete="username"></label><label>Password <input id="password" type="password" placeholder="12–64 characters" autocomplete="new-password"></label><button id="saveIdentity">Save for next reboot</button></div><p class="muted">Leave password blank to retain the current password (or keep authentication disabled if none is set). Set a strong password to enable authentication and firmware updates. Changes apply after reboot. Use a trusted LAN or VPN; HTTP and RTSP are not encrypted.</p><div id="displaySettings" hidden><div class="flex"><label>LCD brightness <select id="brightness"><option value="1">Low</option><option value="2">Medium</option><option value="3">High</option></select></label><label>Screen timeout <select id="screenTimeout"><option value="0">Never</option><option value="30">30 seconds</option><option value="60">1 minute</option><option value="300">5 minutes</option></select></label><button id="saveDisplay">Apply</button></div><p class="muted">Press either front or side button to wake the display.</p></div></section>
+<section><h2>Firmware update</h2><p id="otaHint">Requires password authentication and a Wi-Fi connection. Upload only the correct firmware.bin for this board. Keep USB power connected.</p><div class="flex"><input type="file" id="firmware" accept=".bin" disabled><button id="update" disabled>Upload and reboot</button></div><progress id="uploadProgress" max="100" value="0" hidden></progress></section>
 <p id="notice" role="status"></p>
 <script>
 const $=id=>document.getElementById(id);
-let socket,ctx,node,queue,read=0,write=0,available=0,phase=0,inputRate=24000,initial=true,wsToken='',running=false,playing=false,latencyMs=170,updating=false;
+let socket,ctx,node,queue,read=0,write=0,available=0,phase=0,inputRate=24000,initial=true,wsToken='',running=false,playing=false,latencyMs=170,updating=false,deviceLoaded=false,uploading=false,priorSamples=null,priorTime=0;
 $('ip').textContent=location.hostname;
 function post(path,data){return fetch('/api/action/'+path,{method:'POST',headers:{'X-ESP32MIC-CSRF':'1','Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(data)}).then(r=>{if(!r.ok)throw Error('HTTP '+r.status);return r.json()})}
 function notice(s){$('notice').textContent=s}
-async function refresh(){if(updating)return;updating=true;try{
- const [a,c,p]=await Promise.all([fetch('/api/audio_status',{cache:'no-store'}).then(r=>r.json()),fetch('/api/clients',{cache:'no-store'}).then(r=>r.json()),fetch('/api/perf_status',{cache:'no-store'}).then(r=>r.json())]);
- $('perf').textContent='Free heap: '+Math.round(p.heap.free/1024)+' KiB · Wi-Fi: '+p.wifi_rssi_dbm+' dBm · Uptime: '+Math.round(p.uptime_ms/1000)+' s · I2S errors: '+a.i2s_error_count;
+async function refresh(){if(updating||uploading)return;updating=true;try{
+ const [a,c,p,d]=await Promise.all([fetch('/api/audio_status',{cache:'no-store'}).then(r=>r.json()),fetch('/api/clients',{cache:'no-store'}).then(r=>r.json()),fetch('/api/perf_status',{cache:'no-store'}).then(r=>r.json()),fetch('/api/device',{cache:'no-store'}).then(r=>r.json())]);
+ $('rms').textContent='RMS '+(d.rms_level? (20*Math.log10(d.rms_level/32768)).toFixed(1)+' dBFS':'−∞ dBFS');
+ $('battery').textContent=d.battery_mv>0?'Battery: '+(d.battery_mv/1000).toFixed(3)+' V · '+(d.charging?'Charging':d.usb_power?'USB power':'Battery power'):'Battery telemetry unavailable';
+ const now=performance.now();let rate=priorSamples===null?null:((d.produced_samples-priorSamples)>>>0)*1000/(now-priorTime);
+ if(priorSamples!==null&&rate>=0&&rate<100000)$('capture').textContent='Capture: '+Math.round(rate)+' samples/s · last audio '+d.last_audio_age_ms+' ms ago';
+ priorTime=now;priorSamples=d.produced_samples;
+ $('mdns').textContent=d.mdns?'Network hostname: '+d.hostname+'.local':'mDNS not available';
+ if(!deviceLoaded){$('hostname').value=d.hostname;$('username').value=d.username||'admin';$('brightness').value=d.display_brightness;$('screenTimeout').value=d.display_timeout_s;deviceLoaded=true}
+ $('displaySettings').hidden=d.display_brightness===0;
+ $('firmware').disabled=$('update').disabled=!d.auth_enabled;
+ $('perf').textContent='Free heap: '+Math.round(p.heap.free/1024)+' KiB · Wi-Fi: '+p.wifi_rssi_dbm+' dBm · Wi-Fi losses: '+d.wifi_losses+' · Uptime: '+Math.round(p.uptime_ms/1000)+' s · I2S errors: '+a.i2s_error_count;
  inputRate=a.sample_rate_hz||24000;wsToken=c.ws_token||'';latencyMs=c.latency_ms;
  $('format').textContent=inputRate+' Hz · 16-bit mono';$('gain').textContent='Gain '+((16-a.convert_shift)*6)+' dB';
  $('level').value=a.peak_level||0;$('db').textContent=a.peak_level? (20*Math.log10(a.peak_level/32767)).toFixed(1)+' dBFS':'−∞ dBFS';
@@ -27,7 +38,7 @@ async function refresh(){if(updating)return;updating=true;try{
  $('auth').textContent=c.auth_enabled?'Authentication enabled; local network audio is not encrypted.':'Authentication off — restrict network access to trusted clients.';
  if(initial){$('latency').value=String(c.latency_ms);initial=false}
  $('count').textContent='('+c.clients.length+'/4)';$('empty').hidden=c.clients.length>0;
- $('rows').replaceChildren();for(const x of c.clients){const tr=document.createElement('tr');for(const v of [x.ip,x.protocol,x.seconds+' s',x.bytes.toLocaleString(),x.skipped_samples.toLocaleString()]){const td=document.createElement('td');td.textContent=v;tr.append(td)}const td=document.createElement('td'),b=document.createElement('button');b.textContent='Disconnect';b.onclick=async()=>{try{await post('disconnect',{id:x.id});refresh()}catch(e){notice(e.message)}};td.append(b);tr.append(td);$('rows').append(tr)}
+ $('rows').replaceChildren();for(const x of c.clients){const tr=document.createElement('tr');for(const v of [x.ip,x.protocol,x.seconds+' s',x.bytes.toLocaleString(),x.skipped_samples.toLocaleString(),(x.bytes+2*x.skipped_samples? (100*x.bytes/(x.bytes+2*x.skipped_samples)).toFixed(1)+'%':'—')]){const td=document.createElement('td');td.textContent=v;tr.append(td)}const td=document.createElement('td'),b=document.createElement('button');b.textContent='Disconnect';b.onclick=async()=>{try{await post('disconnect',{id:x.id});refresh()}catch(e){notice(e.message)}};td.append(b);tr.append(td);$('rows').append(tr)}
  }catch(e){notice('Device status unavailable: '+e.message)}finally{updating=false}}
 function stop(){running=false;playing=false;if(socket){socket.onclose=null;socket.close();socket=null}if(node){node.disconnect();node=null}if(ctx){ctx.close().catch(()=>{});ctx=null}$('listen').disabled=false;$('stop').disabled=true;$('player').textContent='Idle';$('buffer').textContent=''}
 $('listen').onclick=async()=>{try{
@@ -51,6 +62,9 @@ $('listen').onclick=async()=>{try{
  $('disconnect').onclick=async()=>{stop();try{await post('disconnect',{id:0});refresh()}catch(e){notice(e.message)}};
  $('restart').onclick=async()=>{stop();try{await post('restart-audio',{});notice('Audio restarted');refresh()}catch(e){notice(e.message)}};
  $('reboot').onclick=async()=>{if(!confirm('Reboot the microphone?'))return;stop();try{await post('reboot',{});notice('Reboot requested')}catch(e){notice(e.message)}};
- addEventListener('pagehide',stop);refresh();setInterval(refresh,500);
+ $('saveIdentity').onclick=async()=>{try{await post('identity',{hostname:$('hostname').value,username:$('username').value,password:$('password').value});$('password').value='';notice('Saved. Reboot to apply hostname and credentials.')}catch(e){notice(e.message)}};
+ $('saveDisplay').onclick=async()=>{try{await post('display',{brightness:$('brightness').value,timeout:$('screenTimeout').value});notice('Display settings saved')}catch(e){notice(e.message)}};
+ $('update').onclick=()=>{const f=$('firmware').files[0];if(!f||!confirm('Upload '+f.name+' and reboot? All streams will stop.'))return;stop();uploading=true;$('update').disabled=true;$('uploadProgress').hidden=false;const form=new FormData();form.append('firmware',f);const xhr=new XMLHttpRequest();xhr.open('POST','/api/action/ota');xhr.setRequestHeader('X-ESP32MIC-CSRF','1');xhr.setRequestHeader('X-Firmware-Size',String(f.size));xhr.upload.onprogress=e=>{if(e.lengthComputable)$('uploadProgress').value=e.loaded/e.total*100};xhr.onload=()=>{uploading=false;notice(xhr.status===200?'Firmware accepted; device rebooting.':'Upload failed: HTTP '+xhr.status);refresh()};xhr.onerror=()=>{uploading=false;notice('Connection lost during upload; verify device before retrying.');refresh()};xhr.send(form)};
+ addEventListener('pagehide',stop);refresh();setInterval(refresh,1000);
 </script>
 </html>

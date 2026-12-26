@@ -148,6 +148,7 @@ static int16_t* s_historyStorage = nullptr;
 static portMUX_TYPE s_historyLock = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_filterLock = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_producerStop = false;
+static volatile uint32_t s_produced=0,s_lastProduced=0,s_rms=0;
 uint64_t audioPipeline_liveCursor() {
     portENTER_CRITICAL(&s_historyLock);
     uint64_t pos=s_history.end();
@@ -199,7 +200,9 @@ static void i2sProducerTask(void* /*arg*/) {
         // therefore reflect the raw mic signal after bit-shift conversion.
         bool clipped = false;
         int16_t blockPeak = 0;
+        uint64_t energy=0;
         for (size_t i = 0; i < frames; ++i) {
+            energy+=(int64_t)out16[i]*out16[i];
             int16_t abs_s = out16[i] < 0 ? (out16[i] == -32768 ? 32767 : -out16[i]) : out16[i];
             if (abs_s > blockPeak) blockPeak = abs_s;
             if (abs_s > s_peak_hold)   s_peak_hold  = abs_s;
@@ -208,6 +211,7 @@ static void i2sProducerTask(void* /*arg*/) {
                 clipped = true;
             }
         }
+        s_rms=frames?(uint32_t)sqrtf((float)(energy/frames)):0;
         s_peak_level = blockPeak;
         s_clipped_last_block = clipped;
 
@@ -215,6 +219,7 @@ static void i2sProducerTask(void* /*arg*/) {
         audioPipeline_applyHPF(out16, frames);
         portENTER_CRITICAL(&s_historyLock);
         s_history.write(out16, frames);
+        s_produced+=(uint32_t)frames;s_lastProduced=millis();
         portEXIT_CRITICAL(&s_historyLock);
     }
     g_i2s_task = nullptr;
@@ -364,6 +369,7 @@ bool audioPipeline_init() {
     }
     s_history.reset(s_historyStorage, s_active_ringbuf_capacity / sizeof(int16_t));
     s_producerStop = false;
+    s_lastProduced=millis();
     g_rb_ok = true;
 
     // --- HPF coefficients ---
@@ -398,7 +404,11 @@ bool audioPipeline_init() {
 
 void audioPipeline_stop() {
     s_producerStop=true;
-    while (g_i2s_task) delay(10); // bounded I2S read returns within 100 ms
+    uint32_t started=millis();
+    while (g_i2s_task) {
+        if(millis()-started>2000){LOGE("I2S producer stuck during stop; rebooting\n");ESP.restart();return;}
+        delay(10);
+    }
     portENTER_CRITICAL(&s_historyLock);
     s_history.reset(nullptr,0);
     portEXIT_CRITICAL(&s_historyLock);
@@ -433,6 +443,7 @@ AudioMetrics audioPipeline_getMetrics() {
     m.clipped_last_block = s_clipped_last_block;
     m.i2s_error_count    = s_i2s_error_count;
     m.rb_drop_count      = s_rb_drop_count;
+    m.rms_level=s_rms;m.produced_samples=s_produced;m.last_produced_ms=s_lastProduced;
     return m;
 }
 

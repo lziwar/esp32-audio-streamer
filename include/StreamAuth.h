@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include <WebServer.h>
+#include "DeviceSettings.h"
 #include "mbedtls/base64.h"
 #include "esp_system.h"
 
@@ -11,9 +12,9 @@
 #define STREAM_AUTH_PASSWORD ""
 #endif
 
-inline bool streamAuthEnabled() { return strlen(STREAM_AUTH_PASSWORD)>0; }
+inline bool streamAuthEnabled() { return strlen(deviceSettings_password())>0; }
 inline bool streamAuthWeb(WebServer& s) {
-    if (!streamAuthEnabled() || s.authenticate(STREAM_AUTH_USER, STREAM_AUTH_PASSWORD)) return true;
+    if (!streamAuthEnabled() || s.authenticate(deviceSettings_user(), deviceSettings_password())) return true;
     s.requestAuthentication(BASIC_AUTH, "ESP32 microphone"); return false;
 }
 inline String streamAuthBase64(const uint8_t* v, size_t n) {
@@ -23,7 +24,7 @@ inline String streamAuthBase64(const uint8_t* v, size_t n) {
 }
 inline bool streamAuthHeader(const String& received) {
     if(!streamAuthEnabled()) return true;
-    String creds=String(STREAM_AUTH_USER)+":"+STREAM_AUTH_PASSWORD;
+    String creds=String(deviceSettings_user())+":"+deviceSettings_password();
     String expected="Basic "+streamAuthBase64((const uint8_t*)creds.c_str(),creds.length());
     return received==expected;
 }
