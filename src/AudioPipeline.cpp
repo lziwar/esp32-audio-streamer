@@ -1,6 +1,7 @@
 // AudioPipeline.cpp — I2S microphone, ring buffer, and HPF DSP pipeline.
 
 #include "AudioPipeline.h"
+#include "AudioHistory.h"
 #include "AppState.h"
 #include "RuntimeSettings.h"
 
@@ -142,6 +143,24 @@ static volatile uint32_t s_rb_drop_count     = 0;
 static volatile int s_active_convert_shift = CONVERT_SHIFT;
 static volatile int s_active_sample_rate_hz = SAMPLE_RATE_HZ;
 static volatile size_t s_active_ringbuf_capacity = 0;
+static AudioHistory s_history;
+static int16_t* s_historyStorage = nullptr;
+static portMUX_TYPE s_historyLock = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_filterLock = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool s_producerStop = false;
+uint64_t audioPipeline_liveCursor() {
+    portENTER_CRITICAL(&s_historyLock);
+    uint64_t pos=s_history.end();
+    portEXIT_CRITICAL(&s_historyLock);
+    return pos;
+}
+size_t audioPipeline_read(uint64_t& cursor, int16_t* output, size_t frames, uint16_t maxLagMs, uint64_t& skipped) {
+    portENTER_CRITICAL(&s_historyLock);
+    size_t n=s_history.read(cursor, output, frames, (size_t)s_active_sample_rate_hz*maxLagMs/1000, skipped);
+    s_rb_drop_count += (uint32_t)skipped;
+    portEXIT_CRITICAL(&s_historyLock);
+    return n;
+}
 
 static void i2sProducerTask(void* /*arg*/) {
     const size_t frames_per_chunk = CHUNK_FRAMES;
@@ -151,11 +170,11 @@ static void i2sProducerTask(void* /*arg*/) {
     static InputSample input[CHUNK_FRAMES];
     static int16_t out16[CHUNK_FRAMES];
 
-    for (;;) {
+    while (!s_producerStop) {
         size_t bytes_read = 0;
         esp_err_t err = i2s_read(I2S_PORT, (void*)input,
                                  frames_per_chunk * BYTES_PER_SAMPLE_IN,
-                                 &bytes_read, portMAX_DELAY);
+                                 &bytes_read, pdMS_TO_TICKS(100));
         if (err != ESP_OK || bytes_read == 0) {
             s_i2s_error_count++;
             vTaskDelay(pdMS_TO_TICKS(1));
@@ -179,23 +198,27 @@ static void i2sProducerTask(void* /*arg*/) {
         // HPF is applied later in StreamServer before transmission; metrics
         // therefore reflect the raw mic signal after bit-shift conversion.
         bool clipped = false;
+        int16_t blockPeak = 0;
         for (size_t i = 0; i < frames; ++i) {
             int16_t abs_s = out16[i] < 0 ? (out16[i] == -32768 ? 32767 : -out16[i]) : out16[i];
-            if (abs_s > s_peak_level)  s_peak_level = abs_s;
+            if (abs_s > blockPeak) blockPeak = abs_s;
             if (abs_s > s_peak_hold)   s_peak_hold  = abs_s;
             if (abs_s == 32767) {
                 s_clip_count++;
                 clipped = true;
             }
         }
+        s_peak_level = blockPeak;
         s_clipped_last_block = clipped;
 
-        size_t bytes = frames * sizeof(int16_t);
-        BaseType_t sent = xRingbufferSend(g_ringbuf, out16, bytes, 0);
-        if (sent != pdTRUE) {
-            s_rb_drop_count++;
-        }
+        // Filter once before publishing; all clients receive the same PCM.
+        audioPipeline_applyHPF(out16, frames);
+        portENTER_CRITICAL(&s_historyLock);
+        s_history.write(out16, frames);
+        portEXIT_CRITICAL(&s_historyLock);
     }
+    g_i2s_task = nullptr;
+    vTaskDelete(nullptr);
 }
 
 #if defined(M5STICKC_PLUS_PDM) && M5STICKC_PLUS_PDM
@@ -327,28 +350,21 @@ bool audioPipeline_init() {
     for (size_t i = 0; i < (sizeof(kFallbackCaps) / sizeof(kFallbackCaps[0])); ++i) {
         size_t cap = kFallbackCaps[i];
         if (s_active_ringbuf_capacity == cap) continue;  // skip duplicates
-        g_ringbuf = xRingbufferCreate(cap, RINGBUF_TYPE_BYTEBUF);
-        if (g_ringbuf) {
+        s_historyStorage = (int16_t*)malloc(cap);
+        if (s_historyStorage) {
             s_active_ringbuf_capacity = cap;
             break;
         }
     }
-    if (!g_ringbuf) {
+    if (!s_historyStorage) {
         LOGE("[RB] create failed at all candidate capacities\n");
         i2s_driver_uninstall(I2S_PORT);
         g_i2s_ok = false;
         return false;
     }
+    s_history.reset(s_historyStorage, s_active_ringbuf_capacity / sizeof(int16_t));
+    s_producerStop = false;
     g_rb_ok = true;
-
-    if (xTaskCreatePinnedToCore(i2sProducerTask, "i2s_producer",
-                            6144, nullptr, 5, &g_i2s_task, 0) != pdPASS) {
-        LOGE("[RB] producer task creation failed\n");
-        audioPipeline_stop();
-        return false;
-    }
-    LOGI("[RB] created %u bytes, producer task started\n",
-         (unsigned)s_active_ringbuf_capacity);
 
     // --- HPF coefficients ---
     const float fs = (float)sample_rate_hz;
@@ -362,6 +378,17 @@ bool audioPipeline_init() {
          s_hpf_enabled ? "ENABLED" : "disabled",
          (int)g_runtime_settings.hpf_cutoff_hz, R, (long)s_hpf_a_q15);
 
+    s_hpf_enabled = g_runtime_settings.hpf_enabled;
+    s_hpf_prev_x_i16=0; s_hpf_prev_y_i32=0;
+    if (xTaskCreatePinnedToCore(i2sProducerTask, "i2s_producer",
+                            6144, nullptr, 5, &g_i2s_task, 0) != pdPASS) {
+        LOGE("[RB] producer task creation failed\n");
+        audioPipeline_stop();
+        return false;
+    }
+    LOGI("[RB] created %u bytes, producer task started\n",
+         (unsigned)s_active_ringbuf_capacity);
+
     LOGI("[AP] profile=%s sample_rate=%d convert_shift=%d\n",
          audioProfile_name(g_runtime_settings.audio_profile),
          s_active_sample_rate_hz, s_active_convert_shift);
@@ -370,25 +397,32 @@ bool audioPipeline_init() {
 }
 
 void audioPipeline_stop() {
-    if (g_i2s_task) { vTaskDelete(g_i2s_task); g_i2s_task = nullptr; }
-    if (g_ringbuf)  { vRingbufferDelete(g_ringbuf); g_ringbuf = nullptr; }
+    s_producerStop=true;
+    while (g_i2s_task) delay(10); // bounded I2S read returns within 100 ms
+    portENTER_CRITICAL(&s_historyLock);
+    s_history.reset(nullptr,0);
+    portEXIT_CRITICAL(&s_historyLock);
+    free(s_historyStorage);
+    s_historyStorage=nullptr;
     if (g_i2s_ok)   { i2s_driver_uninstall(I2S_PORT); g_i2s_ok = false; }
     g_rb_ok = false;
 }
 
 void audioPipeline_applyHPF(int16_t* buf, size_t frames) {
-    if (!s_hpf_enabled) return;
+    portENTER_CRITICAL(&s_filterLock);
+    if (!s_hpf_enabled) { portEXIT_CRITICAL(&s_filterLock); return; }
     for (size_t i = 0; i < frames; ++i) {
         int16_t x  = buf[i];
         int32_t yi = (int32_t)x
                    - (int32_t)s_hpf_prev_x_i16
-                   + (int32_t)((s_hpf_a_q15 * s_hpf_prev_y_i32) >> 15);
+                   + (int32_t)(((int64_t)s_hpf_a_q15 * s_hpf_prev_y_i32) >> 15);
         s_hpf_prev_x_i16 = x;
         s_hpf_prev_y_i32 = yi;
         if (yi >  32767) yi =  32767;
         if (yi < -32768) yi = -32768;
         buf[i] = (int16_t)yi;
     }
+    portEXIT_CRITICAL(&s_filterLock);
 }
 
 AudioMetrics audioPipeline_getMetrics() {
@@ -419,7 +453,6 @@ size_t audioPipeline_getRingBufCapacityBytes() {
 }
 
 void audioPipeline_setHpfConfig(bool enabled, int cutoff_hz) {
-    s_hpf_enabled = enabled;
     // Recompute Q15 coefficient for new cutoff
     const float fs = (float)s_active_sample_rate_hz;
     const float fc = (float)cutoff_hz;
@@ -427,10 +460,13 @@ void audioPipeline_setHpfConfig(bool enabled, int cutoff_hz) {
     float aq = R * 32768.0f;
     if (aq < 0.0f)     aq = 0.0f;
     if (aq > 32767.0f) aq = 32767.0f;
+    portENTER_CRITICAL(&s_filterLock);
+    s_hpf_enabled = enabled;
     s_hpf_a_q15 = (int32_t)lrintf(aq);
     // Reset filter state to avoid transient glitch
     s_hpf_prev_x_i16 = 0;
     s_hpf_prev_y_i32 = 0;
+    portEXIT_CRITICAL(&s_filterLock);
     LOGI("[HPF] updated: %s, fc=%d Hz (a_q15=%ld)\n",
          s_hpf_enabled ? "ENABLED" : "disabled", cutoff_hz, (long)s_hpf_a_q15);
 }

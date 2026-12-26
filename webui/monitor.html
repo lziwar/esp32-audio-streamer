@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>IP Microphone</title>
+<style>
+:root{color-scheme:light dark;font:15px system-ui;--accent:#0d9488}body{max-width:880px;margin:0 auto;padding:24px}nav{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:22px}a{color:inherit}h1{font-size:28px;margin:0 0 15px}h2{font-size:17px;margin:0 0 14px}section{border:1px solid #8885;border-radius:12px;padding:18px;margin-bottom:14px}button,select{font:inherit;padding:9px 13px;border:1px solid #8886;border-radius:8px;cursor:pointer}button.primary{background:#087e73;color:white;border:0}button.danger{color:#dc2626}button:disabled{opacity:.5}small,.muted{opacity:.75}.flex{display:flex;gap:10px;align-items:center;flex-wrap:wrap}progress{width:100%;height:20px;accent-color:var(--accent)}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:9px 5px;border-bottom:1px solid #8883;overflow-wrap:anywhere}code{overflow-wrap:anywhere}#notice{min-height:1.5em;color:#d97706}#clients{overflow:auto}.status{font-weight:600}.metric{font-size:24px;font-weight:600}
+</style>
+<h1>IP Microphone <small id="ip"></small></h1>
+<nav><strong>Live</strong><a href="/audio">Audio settings</a><a href="/wifi">Wi-Fi</a><a href="#system">System</a><a href="/dashboard">Legacy dashboard</a></nav>
+<section><h2>Live listening</h2><div class="flex"><button id="listen" class="primary">Start listening</button><button id="stop" disabled>Stop</button><span id="player" class="status">Idle</span></div><p class="muted" id="format">Connecting…</p><label for="level">Microphone level</label><progress id="level" max="32767" value="0"></progress><div class="flex"><span id="db">−∞ dBFS</span><span id="gain"></span><span id="buffer"></span></div></section>
+<section><h2>Streaming settings</h2><div class="flex"><label for="latency">Latency / maximum queued audio</label><select id="latency"><option value="80">Low latency · 80 ms</option><option value="170">Balanced · 170 ms</option><option value="500">Stability · 500 ms</option></select><button id="apply">Apply</button></div><p><span id="httpState"></span> · <span id="rtspState"></span></p><p>HTTP <code id="http"></code></p><p>RTSP <code id="rtsp"></code></p><p class="muted" id="auth"></p></section>
+<section><h2>Connected clients <span id="count"></span></h2><div id="clients"><table><thead><tr><th>IP address</th><th>Protocol</th><th>Duration</th><th>Audio bytes</th><th>Skipped samples</th><th></th></tr></thead><tbody id="rows"></tbody></table></div><p id="empty" class="muted">No clients connected.</p><button id="disconnect" class="danger">Disconnect all</button></section>
+<section id="system"><h2>System</h2><p id="perf" class="muted">Loading diagnostics…</p><div class="flex"><button id="restart">Restart audio</button><button id="reboot" class="danger">Reboot device</button></div></section>
+<p id="notice" role="status"></p>
+<script>
+const $=id=>document.getElementById(id);
+let socket,ctx,node,queue,read=0,write=0,available=0,phase=0,inputRate=24000,initial=true,wsToken='',running=false,playing=false,latencyMs=170,updating=false;
+$('ip').textContent=location.hostname;
+function post(path,data){return fetch('/api/action/'+path,{method:'POST',headers:{'X-ESP32MIC-CSRF':'1','Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(data)}).then(r=>{if(!r.ok)throw Error('HTTP '+r.status);return r.json()})}
+function notice(s){$('notice').textContent=s}
+async function refresh(){if(updating)return;updating=true;try{
+ const [a,c,p]=await Promise.all([fetch('/api/audio_status',{cache:'no-store'}).then(r=>r.json()),fetch('/api/clients',{cache:'no-store'}).then(r=>r.json()),fetch('/api/perf_status',{cache:'no-store'}).then(r=>r.json())]);
+ $('perf').textContent='Free heap: '+Math.round(p.heap.free/1024)+' KiB · Wi-Fi: '+p.wifi_rssi_dbm+' dBm · Uptime: '+Math.round(p.uptime_ms/1000)+' s · I2S errors: '+a.i2s_error_count;
+ inputRate=a.sample_rate_hz||24000;wsToken=c.ws_token||'';latencyMs=c.latency_ms;
+ $('format').textContent=inputRate+' Hz · 16-bit mono';$('gain').textContent='Gain '+((16-a.convert_shift)*6)+' dB';
+ $('level').value=a.peak_level||0;$('db').textContent=a.peak_level? (20*Math.log10(a.peak_level/32767)).toFixed(1)+' dBFS':'−∞ dBFS';
+ $('httpState').textContent='HTTP/WS: '+(c.http_ready?'Ready':'Unavailable');$('rtspState').textContent='RTSP: '+(c.rtsp_ready?'Ready':'Unavailable');
+ $('http').textContent=a.stream_wav_url;$('rtsp').textContent=a.rtsp_url;
+ $('auth').textContent=c.auth_enabled?'Authentication enabled; local network audio is not encrypted.':'Authentication off — restrict network access to trusted clients.';
+ if(initial){$('latency').value=String(c.latency_ms);initial=false}
+ $('count').textContent='('+c.clients.length+'/4)';$('empty').hidden=c.clients.length>0;
+ $('rows').replaceChildren();for(const x of c.clients){const tr=document.createElement('tr');for(const v of [x.ip,x.protocol,x.seconds+' s',x.bytes.toLocaleString(),x.skipped_samples.toLocaleString()]){const td=document.createElement('td');td.textContent=v;tr.append(td)}const td=document.createElement('td'),b=document.createElement('button');b.textContent='Disconnect';b.onclick=async()=>{try{await post('disconnect',{id:x.id});refresh()}catch(e){notice(e.message)}};td.append(b);tr.append(td);$('rows').append(tr)}
+ }catch(e){notice('Device status unavailable: '+e.message)}finally{updating=false}}
+function stop(){running=false;playing=false;if(socket){socket.onclose=null;socket.close();socket=null}if(node){node.disconnect();node=null}if(ctx){ctx.close().catch(()=>{});ctx=null}$('listen').disabled=false;$('stop').disabled=true;$('player').textContent='Idle';$('buffer').textContent=''}
+$('listen').onclick=async()=>{try{
+ stop();await refresh();running=true;const sourceRate=inputRate;ctx=new (window.AudioContext||window.webkitAudioContext)();await ctx.resume();
+ // ScriptProcessor is used deliberately for plain HTTP on local devices.
+ // Independent local jitter buffer; discard oldest samples above the cap.
+ const capacity=Math.ceil(sourceRate*Math.max(0.10,latencyMs/1000));queue=new Float32Array(capacity);read=write=available=phase=0;playing=false;
+ node=ctx.createScriptProcessor(1024,0,1);const ratio=sourceRate/ctx.sampleRate;
+ node.onaudioprocess=e=>{const output=e.outputBuffer.getChannelData(0);output.fill(0);if(!running)return;
+ if(!playing&&available>Math.ceil(sourceRate*.035)){playing=true}
+ if(playing){for(let i=0;i<output.length;i++){if(available<2){playing=false;phase=0;break}output[i]=queue[read]*(1-phase)+queue[(read+1)%capacity]*phase;phase+=ratio;while(phase>=1&&available){read=(read+1)%capacity;available--;phase--}}}
+ $('buffer').textContent=Math.round(available/sourceRate*1000)+' ms buffered';};
+ node.connect(ctx.destination);
+ socket=new WebSocket('ws://'+location.hostname+':81/ws'+(wsToken?'?token='+encodeURIComponent(wsToken):''));socket.binaryType='arraybuffer';
+ socket.onopen=()=>{$('player').textContent='Live';$('listen').disabled=true;$('stop').disabled=false};
+ socket.onmessage=e=>{if(!running||!(e.data instanceof ArrayBuffer))return;const v=new DataView(e.data);for(let i=0;i+1<v.byteLength;i+=2){if(available===capacity){read=(read+1)%capacity;available--;phase=0}queue[write]=v.getInt16(i,true)/32768;write=(write+1)%capacity;available++}};
+ socket.onerror=()=>{notice('WebSocket connection failed');stop()};socket.onclose=()=>{notice('Stream closed');stop()};
+ $('listen').disabled=true;$('stop').disabled=false;$('player').textContent='Connecting';
+ }catch(e){stop();notice(e.message)}};
+ $('stop').onclick=stop;$('apply').onclick=async()=>{try{await post('latency',{ms:$('latency').value});if(running)stop();notice('Latency updated. Start listening to apply the new local buffer.');refresh()}catch(e){notice(e.message)}};
+ $('disconnect').onclick=async()=>{stop();try{await post('disconnect',{id:0});refresh()}catch(e){notice(e.message)}};
+ $('restart').onclick=async()=>{stop();try{await post('restart-audio',{});notice('Audio restarted');refresh()}catch(e){notice(e.message)}};
+ $('reboot').onclick=async()=>{if(!confirm('Reboot the microphone?'))return;stop();try{await post('reboot',{});notice('Reboot requested')}catch(e){notice(e.message)}};
+ addEventListener('pagehide',stop);refresh();setInterval(refresh,500);
+</script>
+</html>

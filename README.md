@@ -23,8 +23,10 @@ Tested on a **Wemos D1 Mini32**. Other ESP32 boards should work if the I2S pins 
 
 The `m5stickc_plus` build target uses the onboard PDM microphone and AXP192
 microphone rail on the original M5StickC Plus (not Plus2). HTTP WAV and
-RTSP/TCP are unchanged. See [build, flash and hardware test instructions](docs/m5stickc-plus.md).
-Physical hardware validation is pending.
+RTSP/TCP are supported alongside a low-latency WebSocket listener. Up to
+three HTTP/WebSocket listeners and one RTSP session can run concurrently,
+with independent cursors and disconnect controls. See [build, flash and hardware test instructions](docs/m5stickc-plus.md).
+The initial PDM port played audio on hardware; the multi-client revision still needs hardware testing.
 
 ## Hardware
 

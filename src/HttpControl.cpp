@@ -5,6 +5,7 @@
 #include "AudioPipeline.h"
 #include "Scheduler.h"
 #include "StreamServer.h"
+#include "StreamAuth.h"
 #include "RuntimeSettings.h"
 #include "NetworkManager.h"
 #include "LogBuffer.h"
@@ -746,22 +747,15 @@ static void handleApiResetPeakHold(WebServer& server) {
 static void handleApiRestartAudio(WebServer& server) {
     if (!csrfOk(server)) { rejectCsrf(server); return; }
     LOGI("restart-audio requested\n");
-    server.send(200, "application/json", "{\"ok\":true,\"action\":\"restart-audio\"}");
-    // Signal the stream loop to exit cleanly before tearing down the pipeline.
-    // This prevents a race where audioPipeline_stop() destroys the ring buffer
-    // while the stream task is still reading from it.
-    if (g_stream_active) {
-        LOGI("restart-audio: waiting for stream session to drain\n");
-        if (!streamServer_requestStopAndWait(2000)) {
-            LOGW("restart-audio: stream session did not drain in time, proceeding\n");
-        }
+    if (!streamServer_requestStopAndWait(2500)) {
+        streamServer_resume();
+        server.send(409, "application/json", "{\"error\":\"clients did not drain; retry\"}");
+        return;
     }
-    delay(50);
     audioPipeline_stop();
-    delay(100);
-    if (!audioPipeline_init()) {
-        LOGE("restart-audio: audioPipeline_init() failed\n");
-    }
+    bool ok=audioPipeline_init();
+    streamServer_resume();
+    server.send(ok?200:500,"application/json",ok?"{\"ok\":true}":"{\"error\":\"audio init failed\"}");
 }
 
 // --------------------------------------------------------
@@ -802,23 +796,45 @@ void httpControl_registerRoutes(WebServer& server) {
     server.collectHeaders(CUSTOM_HEADERS, 1);
 
     // Use lambdas to capture the server reference into the zero-arg handlers
-    server.on("/api/status",       HTTP_GET,  [&server]() { handleApiStatus(server);      });
-    server.on("/api/audio_status", HTTP_GET,  [&server]() { handleApiAudioStatus(server); });
-    server.on("/api/perf_status",  HTTP_GET,  [&server]() { handleApiPerfStatus(server);  });
-    server.on("/api/logs",         HTTP_GET,  [&server]() { handleApiLogs(server);        });
-    server.on("/api/wifi_status",  HTTP_GET,  [&server]() { handleApiWifiStatus(server);  });
-    server.on("/api/wifi_scan",    HTTP_GET,  [&server]() { handleApiWifiScan(server);    });
-    server.on("/api/set",          HTTP_POST, [&server]() { handleApiSet(server);         });
-    server.on("/api/wifi/config",    HTTP_POST, [&server]() { handleApiWifiConfig(server);    });
-    server.on("/api/wifi/reconnect", HTTP_POST, [&server]() { handleApiWifiReconnect(server); });
-    server.on("/api/wifi/forget",    HTTP_POST, [&server]() { handleApiWifiForget(server);    });
-    server.on("/api/action/restart-audio", HTTP_POST, [&server]() { handleApiRestartAudio(server); });
-    server.on("/api/action/time-sync",     HTTP_POST, [&server]() { handleApiTimeSync(server);     });
-    server.on("/api/action/reboot",        HTTP_POST, [&server]() { handleApiReboot(server);       });
-    server.on("/api/action/reset-peak-hold", HTTP_POST, [&server]() { handleApiResetPeakHold(server); });
+    server.on("/api/status",       HTTP_GET,  [&server]() { if(streamAuthWeb(server)) handleApiStatus(server);      });
+    server.on("/api/audio_status", HTTP_GET,  [&server]() { if(streamAuthWeb(server)) handleApiAudioStatus(server); });
+    server.on("/api/perf_status",  HTTP_GET,  [&server]() { if(streamAuthWeb(server)) handleApiPerfStatus(server);  });
+    server.on("/api/logs",         HTTP_GET,  [&server]() { if(streamAuthWeb(server)) handleApiLogs(server);        });
+    server.on("/api/wifi_status",  HTTP_GET,  [&server]() { if(streamAuthWeb(server)) handleApiWifiStatus(server);  });
+    server.on("/api/wifi_scan",    HTTP_GET,  [&server]() { if(streamAuthWeb(server)) handleApiWifiScan(server);    });
+    server.on("/api/set",          HTTP_POST, [&server]() { if(streamAuthWeb(server)) handleApiSet(server);         });
+    server.on("/api/wifi/config",    HTTP_POST, [&server]() { if(streamAuthWeb(server)) handleApiWifiConfig(server);    });
+    server.on("/api/wifi/reconnect", HTTP_POST, [&server]() { if(streamAuthWeb(server)) handleApiWifiReconnect(server); });
+    server.on("/api/wifi/forget",    HTTP_POST, [&server]() { if(streamAuthWeb(server)) handleApiWifiForget(server);    });
+    server.on("/api/action/restart-audio", HTTP_POST, [&server]() { if(streamAuthWeb(server)) handleApiRestartAudio(server); });
+    server.on("/api/action/time-sync",     HTTP_POST, [&server]() { if(streamAuthWeb(server)) handleApiTimeSync(server);     });
+    server.on("/api/action/reboot",        HTTP_POST, [&server]() { if(streamAuthWeb(server)) handleApiReboot(server);       });
+    server.on("/api/action/reset-peak-hold", HTTP_POST, [&server]() { if(streamAuthWeb(server)) handleApiResetPeakHold(server); });
+
+    server.on("/api/clients", HTTP_GET, [&server]() {
+        if(streamAuthWeb(server)) server.send(200,"application/json",streamServer_clientsJson());
+    });
+    server.on("/api/action/disconnect", HTTP_POST, [&server]() {
+        if(!streamAuthWeb(server)) return;
+        if(!csrfOk(server)){rejectCsrf(server);return;}
+        String id=server.arg("id");
+        if(!id.length()){server.send(400,"application/json","{\"error\":\"missing id\"}");return;}
+        for(size_t i=0;i<id.length();++i) if(!isDigit(id[i])){server.send(400,"application/json","{\"error\":\"invalid id\"}");return;}
+        bool ok=streamServer_disconnect((uint32_t)strtoul(id.c_str(),nullptr,10));
+        server.send(200,"application/json",ok?"{\"ok\":true}":"{\"ok\":false}");
+    });
+    server.on("/api/action/latency", HTTP_POST, [&server]() {
+        if(!streamAuthWeb(server)) return;
+        if(!csrfOk(server)){rejectCsrf(server);return;}
+        int ms=server.arg("ms").toInt();
+        if(ms!=80 && ms!=170 && ms!=500){server.send(400,"application/json","{\"error\":\"invalid latency\"}");return;}
+        streamServer_setLatency((uint16_t)ms);
+        server.send(200,"application/json","{\"ok\":true}");
+    });
 
     // Suppress harmless browser noise (favicon, etc.) with a silent 404/204.
     server.onNotFound([&server]() {
+        if(!streamAuthWeb(server)) return;
         const String& path = server.uri();
         if (path == "/favicon.ico") {
             server.send(204, "text/plain", "");
