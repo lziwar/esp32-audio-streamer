@@ -7,6 +7,11 @@
 #include <Arduino.h>
 #include <math.h>
 #include "driver/i2s.h"
+#include "esp_idf_version.h"
+#if defined(M5STICKC_PLUS_PDM) && M5STICKC_PLUS_PDM
+#include <Wire.h>
+#include "PcmConversion.h"
+#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/ringbuf.h"
@@ -89,10 +94,20 @@
 // Internal constants
 // ------------------------------------------------------------
 static const i2s_port_t I2S_PORT        = (i2s_port_t)I2S_PORT_NUM;
-static const int BITS_PER_SAMPLE        = 32;
+#if defined(M5STICKC_PLUS_PDM) && M5STICKC_PLUS_PDM
+using InputSample = int16_t;
+static const int BITS_PER_SAMPLE = 16;
+#else
+using InputSample = int32_t;
+static const int BITS_PER_SAMPLE = 32;
+#endif
 static const int BYTES_PER_SAMPLE_IN    = BITS_PER_SAMPLE / 8;
 static const int DMA_BUF_COUNT          = DMA_BUF_COUNT_CFG;
-static const int DMA_BUF_LEN            = 1024;
+#if defined(M5STICKC_PLUS_PDM) && M5STICKC_PLUS_PDM
+static const int DMA_BUF_LEN = 256;
+#else
+static const int DMA_BUF_LEN = 1024;
+#endif
 static const size_t RINGBUF_CAPACITY    = RB_CAPACITY_BYTES;
 
 #if USE_RIGHT_CHANNEL
@@ -131,19 +146,14 @@ static volatile size_t s_active_ringbuf_capacity = 0;
 static void i2sProducerTask(void* /*arg*/) {
     const size_t frames_per_chunk = CHUNK_FRAMES;
     const int convert_shift = s_active_convert_shift;
-    int32_t* in32  = (int32_t*)malloc(frames_per_chunk * BYTES_PER_SAMPLE_IN);
-    int16_t* out16 = (int16_t*)malloc(frames_per_chunk * sizeof(int16_t));
-    if (!in32 || !out16) {
-        LOGE("[RB] buffer alloc failed; stopping producer\n");
-        if (in32)  free(in32);
-        if (out16) free(out16);
-        vTaskDelete(nullptr);
-        return;
-    }
+    // One producer task owns these; reuse across audio restarts instead
+    // of leaking task-owned heap allocations when the task is deleted.
+    static InputSample input[CHUNK_FRAMES];
+    static int16_t out16[CHUNK_FRAMES];
 
     for (;;) {
         size_t bytes_read = 0;
-        esp_err_t err = i2s_read(I2S_PORT, (void*)in32,
+        esp_err_t err = i2s_read(I2S_PORT, (void*)input,
                                  frames_per_chunk * BYTES_PER_SAMPLE_IN,
                                  &bytes_read, portMAX_DELAY);
         if (err != ESP_OK || bytes_read == 0) {
@@ -154,11 +164,15 @@ static void i2sProducerTask(void* /*arg*/) {
 
         size_t frames = bytes_read / BYTES_PER_SAMPLE_IN;
         for (size_t i = 0; i < frames; ++i) {
-            int32_t s = in32[i];
+#if defined(M5STICKC_PLUS_PDM) && M5STICKC_PLUS_PDM
+            out16[i] = pcm16FromPdm(input[i], convert_shift);
+#else
+            int32_t s = input[i];
             s >>= convert_shift;
             if (s >  32767) s =  32767;
             if (s < -32768) s = -32768;
             out16[i] = (int16_t)s;
+#endif
         }
 
         // --- Metrics: scan converted PCM-16 samples (post-convert, pre-HPF).
@@ -184,6 +198,37 @@ static void i2sProducerTask(void* /*arg*/) {
     }
 }
 
+#if defined(M5STICKC_PLUS_PDM) && M5STICKC_PLUS_PDM
+// AXP192 GPIO0/LDOIO0 supplies the SPM1423. Only configure this rail;
+// leave battery charging, CPU supply, display and other PMU settings alone.
+// This is AXP192 register GPIO0, not ESP32 GPIO0 (the PDM clock).
+static bool axpUpdate(uint8_t reg, uint8_t mask, uint8_t value) {
+    Wire1.beginTransmission(0x34);
+    Wire1.write(reg);
+    if (Wire1.endTransmission(false) != 0) return false;
+    if (Wire1.requestFrom(uint8_t(0x34), uint8_t(1)) != 1) return false;
+    uint8_t next = (uint8_t(Wire1.read()) & ~mask) | (value & mask);
+    Wire1.beginTransmission(0x34);
+    Wire1.write(reg);
+    Wire1.write(next);
+    return Wire1.endTransmission() == 0;
+}
+
+static bool enableStickMicPower() {
+    static bool busReady = false;
+    if (!busReady) {
+        busReady = Wire1.begin(21, 22, 100000);
+        if (!busReady) return false;
+    }
+    // Same 3.3 V LDOIO0 setting as M5Stack's official StickC-Plus library.
+    if (!axpUpdate(0x91, 0xF0, 0xF0)) return false;
+    if (!axpUpdate(0x90, 0x07, 0x02)) return false;
+    delay(30);
+    LOGI("[PMIC] AXP192 microphone rail enabled\n");
+    return true;
+}
+#endif
+
 // ------------------------------------------------------------
 // Public API
 // ------------------------------------------------------------
@@ -195,9 +240,19 @@ bool audioPipeline_init() {
     s_active_sample_rate_hz  = sample_rate_hz;
     s_active_convert_shift   = (int)g_runtime_settings.convert_shift;
 
+#if defined(M5STICKC_PLUS_PDM) && M5STICKC_PLUS_PDM
+    if (!enableStickMicPower()) {
+        LOGE("[PMIC] Unable to enable AXP192 microphone rail\n");
+        return false;
+    }
+#endif
     // --- I2S driver ---
     i2s_config_t cfg = {};
-    cfg.mode                = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX);
+#if defined(M5STICKC_PLUS_PDM) && M5STICKC_PLUS_PDM
+    cfg.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX | I2S_MODE_PDM);
+#else
+    cfg.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX);
+#endif
     cfg.sample_rate         = (uint32_t)sample_rate_hz;
     cfg.bits_per_sample     = (i2s_bits_per_sample_t)BITS_PER_SAMPLE;
     cfg.channel_format      = I2S_CHAN_FMT;
@@ -215,6 +270,9 @@ bool audioPipeline_init() {
     }
 
     i2s_pin_config_t pins = {};
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(4, 4, 0)
+    pins.mck_io_num    = I2S_PIN_NO_CHANGE;
+#endif
     pins.bck_io_num    = PIN_I2S_SCK;
     pins.ws_io_num     = PIN_I2S_WS;
     pins.data_out_num  = I2S_PIN_NO_CHANGE;
@@ -222,12 +280,25 @@ bool audioPipeline_init() {
 
     if (i2s_set_pin(I2S_PORT, &pins) != ESP_OK) {
         LOGE("[I2S] set pin failed\n");
+        i2s_driver_uninstall(I2S_PORT);
         return false;
     }
 
     i2s_zero_dma_buffer(I2S_PORT);
-    i2s_set_clk(I2S_PORT, (uint32_t)sample_rate_hz,
-                (i2s_bits_per_sample_t)BITS_PER_SAMPLE, I2S_CHANNEL_MONO);
+#if defined(M5STICKC_PLUS_PDM) && M5STICKC_PLUS_PDM
+    // 64x PDM clock: 1.536 MHz at 24 kHz; 3.072 MHz at 48 kHz.
+    if (i2s_set_pdm_rx_down_sample(I2S_PORT, I2S_PDM_DSR_8S) != ESP_OK) {
+        LOGE("[I2S] PDM decimation setup failed\n");
+        i2s_driver_uninstall(I2S_PORT);
+        return false;
+    }
+#endif
+    if (i2s_set_clk(I2S_PORT, (uint32_t)sample_rate_hz,
+                (i2s_bits_per_sample_t)BITS_PER_SAMPLE, I2S_CHANNEL_MONO) != ESP_OK) {
+        LOGE("[I2S] clock setup failed\n");
+        i2s_driver_uninstall(I2S_PORT);
+        return false;
+    }
 
     LOGI("[I2S] init ok: %d Hz (%s), %d-bit, mono, WS=%d, SCK=%d, SD=%d\n",
          sample_rate_hz,
@@ -240,10 +311,17 @@ bool audioPipeline_init() {
     // RAM-constrained ESP32 variants instead of failing the whole pipeline.
     static const size_t kFallbackCaps[] = {
         RINGBUF_CAPACITY,
+#if defined(M5STICKC_PLUS_PDM) && M5STICKC_PLUS_PDM
+        48 * 1024,
+        32 * 1024,
+        16 * 1024,
+        8 * 1024,
+#else
         192 * 1024,
         128 * 1024,
         96 * 1024,
         64 * 1024,
+#endif
     };
     s_active_ringbuf_capacity = 0;
     for (size_t i = 0; i < (sizeof(kFallbackCaps) / sizeof(kFallbackCaps[0])); ++i) {
@@ -256,16 +334,19 @@ bool audioPipeline_init() {
         }
     }
     if (!g_ringbuf) {
-        LOGE("[RB] create failed at %u/%u/%u/%u/%u bytes\n",
-             (unsigned)kFallbackCaps[0], (unsigned)kFallbackCaps[1],
-             (unsigned)kFallbackCaps[2], (unsigned)kFallbackCaps[3],
-             (unsigned)kFallbackCaps[4]);
+        LOGE("[RB] create failed at all candidate capacities\n");
+        i2s_driver_uninstall(I2S_PORT);
+        g_i2s_ok = false;
         return false;
     }
     g_rb_ok = true;
 
-    xTaskCreatePinnedToCore(i2sProducerTask, "i2s_producer",
-                            6144, nullptr, 5, &g_i2s_task, 0);
+    if (xTaskCreatePinnedToCore(i2sProducerTask, "i2s_producer",
+                            6144, nullptr, 5, &g_i2s_task, 0) != pdPASS) {
+        LOGE("[RB] producer task creation failed\n");
+        audioPipeline_stop();
+        return false;
+    }
     LOGI("[RB] created %u bytes, producer task started\n",
          (unsigned)s_active_ringbuf_capacity);
 
