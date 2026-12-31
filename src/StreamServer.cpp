@@ -10,6 +10,11 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include "StreamAuth.h"
+#include "mbedtls/sha1.h"
+#include <lwip/sockets.h>
+#include <errno.h>
+#include <new>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/ringbuf.h"
@@ -144,7 +149,8 @@ volatile StreamDisconnectReason g_rtsp_last_disconnect_reason   = STREAM_DISC_NO
 volatile uint32_t               g_rtsp_last_session_duration_ms = 0;
 volatile uint32_t               g_rtsp_last_session_tx_bytes    = 0;
 
-static WebServer  s_stream_server(STREAM_PORT);
+static WiFiServer s_stream_server(STREAM_PORT);
+static volatile bool s_httpReady=false, s_rtspReady=false;
 static TaskHandle_t s_stream_task = nullptr;
 
 // RTSP server (raw TCP, port 8554)
@@ -159,6 +165,8 @@ const char* streamServer_transportName(StreamTransport t) {
         case STREAM_TRANSPORT_NONE: return "none";
         case STREAM_TRANSPORT_HTTP: return "http";
         case STREAM_TRANSPORT_RTSP: return "rtsp";
+        case STREAM_TRANSPORT_WS: return "websocket";
+        case STREAM_TRANSPORT_MULTIPLE: return "multiple";
         default:                    return "unknown";
     }
 }
@@ -194,229 +202,213 @@ uint32_t streamServer_getRtspTaskHighWaterMark() {
     return s_rtsp_task ? (uint32_t)uxTaskGetStackHighWaterMark(s_rtsp_task) : 0;
 }
 
-// ------------------------------------------------------------
-// Shared ring-buffer helper
-// ------------------------------------------------------------
-static size_t drainQueuedAudioBytes(size_t max_items = 256) {
-    if (!g_ringbuf) return 0;
-
-    size_t drained = 0;
-    for (size_t i = 0; i < max_items; ++i) {
-        size_t item_size = 0;
-        void* item = xRingbufferReceive(g_ringbuf, &item_size, 0);
-        if (!item) break;
-        drained += item_size;
-        vRingbufferReturnItem(g_ringbuf, item);
-        yield();
+// Fixed client registry: three HTTP/WS sessions and one RTSP session.
+static constexpr int HTTP_SLOTS=3, TOTAL_SLOTS=4;
+struct Session {
+    bool active=false, stop=false;
+    StreamTransport transport=STREAM_TRANSPORT_NONE;
+    uint32_t id=0, started=0, tx=0, skipped=0;
+    uint32_t ip=0;
+};
+static Session s_sessions[TOTAL_SLOTS];
+static uint32_t s_nextId=0;
+static uint16_t s_lagMs=170;
+static portMUX_TYPE s_sessionLock=portMUX_INITIALIZER_UNLOCKED;
+static void refreshActiveLocked() {
+    int count=0; StreamTransport transport=STREAM_TRANSPORT_NONE;
+    for(auto& s:s_sessions) if(s.active) {
+        ++count;
+        if(transport==STREAM_TRANSPORT_NONE) transport=s.transport;
+        else if(transport!=s.transport) transport=STREAM_TRANSPORT_MULTIPLE;
     }
-    return drained;
+    g_stream_active=(count>0); g_stream_active_transport=transport;
 }
-
-// ------------------------------------------------------------
-// Shared streaming handler
-// ------------------------------------------------------------
-static void handleStreamFormat(StreamResponseFormat fmt) {
-    if (!g_rb_ok) {
-        g_stream_last_disconnect_reason = STREAM_DISC_AUDIO_UNAVAILABLE;
-        s_stream_server.send(503, "text/plain", "Ring buffer not ready");
-        return;
-    }
-
-    // Resolve STREAM_FORMAT_DEFAULT to the concrete format.
-    bool useWav = (fmt == STREAM_FORMAT_WAV) ||
-                  (fmt == STREAM_FORMAT_DEFAULT && STREAM_WAV_ENABLE);
-
-    // Reset per-session transmit counters.
-    g_stream_tx_bytes     = 0;
-    g_stream_write_stalls = 0;
-
-    g_stream_active = true;
-    g_stream_active_transport = STREAM_TRANSPORT_HTTP;
-    g_stream_stop_requested = false;
-    g_stream_session_started_ms = (uint32_t)millis();
-    ++g_stream_connect_count;
-    ++g_http_connect_count;
-
-    WiFiClient client = s_stream_server.client();
-    client.setNoDelay(true);
-
-    // The producer keeps filling the ring buffer even when nobody is
-    // connected.  Start each live session at the newest audio instead of
-    // dumping stale backlog in a burst; browsers and FFmpeg expect live audio
-    // to arrive roughly in real time.
-    size_t drained = drainQueuedAudioBytes();
-    if (drained > 0) {
-        LOGI("Stream: drained %u stale bytes before HTTP session\n", (unsigned)drained);
-    }
-
-    client.print("HTTP/1.1 200 OK\r\n");
-    if (useWav) {
-        client.print("Content-Type: audio/x-wav\r\n");
-    } else {
-        client.print("Content-Type: audio/L16; rate=");
-        client.print(audioPipeline_getActiveSampleRateHz());
-        client.print("; channels=1\r\n");
-    }
-    client.print("Cache-Control: no-store\r\nConnection: close\r\n\r\n");
-
-    if (useWav) {
-        const uint32_t sampleRate    = (uint32_t)audioPipeline_getActiveSampleRateHz();
-        const uint16_t channels      = 1;
-        const uint16_t bitsPerSample = 16;
-        const uint32_t byteRate      = sampleRate * channels * (bitsPerSample / 8);
-        const uint16_t blockAlign    = channels * (bitsPerSample / 8);
-        const uint32_t riffSize      = 0xFFFFFFFF;
-        const uint32_t dataSize      = 0xFFFFFFFF;
-        uint8_t hdr[44];
-        hdr[0]='R'; hdr[1]='I'; hdr[2]='F'; hdr[3]='F';
-        hdr[4]=(uint8_t)(riffSize&0xFF); hdr[5]=(uint8_t)((riffSize>>8)&0xFF);
-        hdr[6]=(uint8_t)((riffSize>>16)&0xFF); hdr[7]=(uint8_t)((riffSize>>24)&0xFF);
-        hdr[8]='W'; hdr[9]='A'; hdr[10]='V'; hdr[11]='E';
-        hdr[12]='f'; hdr[13]='m'; hdr[14]='t'; hdr[15]=' ';
-        const uint32_t sc1=16;
-        hdr[16]=(uint8_t)(sc1&0xFF); hdr[17]=(uint8_t)((sc1>>8)&0xFF);
-        hdr[18]=(uint8_t)((sc1>>16)&0xFF); hdr[19]=(uint8_t)((sc1>>24)&0xFF);
-        const uint16_t audioFmt=1;
-        hdr[20]=(uint8_t)(audioFmt&0xFF); hdr[21]=(uint8_t)((audioFmt>>8)&0xFF);
-        hdr[22]=(uint8_t)(channels&0xFF); hdr[23]=(uint8_t)((channels>>8)&0xFF);
-        hdr[24]=(uint8_t)(sampleRate&0xFF); hdr[25]=(uint8_t)((sampleRate>>8)&0xFF);
-        hdr[26]=(uint8_t)((sampleRate>>16)&0xFF); hdr[27]=(uint8_t)((sampleRate>>24)&0xFF);
-        hdr[28]=(uint8_t)(byteRate&0xFF); hdr[29]=(uint8_t)((byteRate>>8)&0xFF);
-        hdr[30]=(uint8_t)((byteRate>>16)&0xFF); hdr[31]=(uint8_t)((byteRate>>24)&0xFF);
-        hdr[32]=(uint8_t)(blockAlign&0xFF); hdr[33]=(uint8_t)((blockAlign>>8)&0xFF);
-        hdr[34]=(uint8_t)(bitsPerSample&0xFF); hdr[35]=(uint8_t)((bitsPerSample>>8)&0xFF);
-        hdr[36]='d'; hdr[37]='a'; hdr[38]='t'; hdr[39]='a';
-        hdr[40]=(uint8_t)(dataSize&0xFF); hdr[41]=(uint8_t)((dataSize>>8)&0xFF);
-        hdr[42]=(uint8_t)((dataSize>>16)&0xFF); hdr[43]=(uint8_t)((dataSize>>24)&0xFF);
-        client.write(hdr, sizeof(hdr));
-    }
-
-    // ----------------------------------------------------------------
-    // Main streaming loop
-    // ----------------------------------------------------------------
-    int idle_count = 0;   // consecutive ring-buffer receive timeouts
-    int stall_count = 0;  // consecutive zero-byte writes across the session
-    StreamDisconnectReason disc_reason = STREAM_DISC_CLIENT_CLOSED;
-
-    while (client.connected() && !g_stream_stop_requested) {
-        // Check for Wi-Fi loss (distinct from client TCP disconnect).
-        if (WiFi.status() != WL_CONNECTED) {
-            LOGW("Stream: Wi-Fi lost mid-session, closing client\n");
-            disc_reason = STREAM_DISC_WIFI_LOST;
-            break;
+static int claimSession(StreamTransport t, IPAddress ip) {
+    portENTER_CRITICAL(&s_sessionLock);
+    int slot=-1;
+    if(!g_stream_stop_requested && g_rb_ok) {
+        int begin=t==STREAM_TRANSPORT_RTSP?HTTP_SLOTS:0;
+        int end=t==STREAM_TRANSPORT_RTSP?TOTAL_SLOTS:HTTP_SLOTS;
+        for(int i=begin;i<end;++i) if(!s_sessions[i].active) { slot=i; break; }
+        if(slot>=0) {
+            Session& s=s_sessions[slot]; s=Session();
+            s.active=true; s.transport=t; s.id=++s_nextId; s.started=millis(); s.ip=(uint32_t)ip;
+            ++g_stream_connect_count;
+            if(t==STREAM_TRANSPORT_RTSP) ++g_rtsp_connect_count; else ++g_http_connect_count;
+            g_stream_session_started_ms=s.started;
+            refreshActiveLocked();
         }
-        size_t item_size = 0;
-        int16_t* chunk = (int16_t*)xRingbufferReceive(g_ringbuf, &item_size, pdMS_TO_TICKS(1000));
-        if (!chunk) {
-            // Ring buffer receive timed out — no audio produced yet or pipeline
-            // is restarting.  Count consecutive idle windows and bail out if
-            // the session has been idle too long.
-            ++idle_count;
-            if (idle_count >= STREAM_IDLE_TIMEOUT_COUNT) {
-                LOGW("Stream idle timeout (%d s), closing client\n",
-                     (int)STREAM_IDLE_TIMEOUT_COUNT);
-                ++g_stream_timeout_count;
-                disc_reason = STREAM_DISC_IDLE_TIMEOUT;
-                break;
-            }
-            yield();
-            continue;
-        }
-        idle_count = 0;  // got data — reset idle window
-
-        size_t frames = item_size / sizeof(int16_t);
-        audioPipeline_applyHPF(chunk, frames);
-
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(chunk);
-        size_t to_write = item_size;
-
-        while (to_write > 0 && client.connected() && !g_stream_stop_requested) {
-            size_t n = client.write(p, to_write);
-            if (n == 0) {
-                ++stall_count;
-                ++g_stream_write_stalls;
-                if (stall_count >= STREAM_WRITE_STALL_LIMIT) {
-                    LOGW("Stream write stalled (%d retries), closing client\n",
-                         (int)STREAM_WRITE_STALL_LIMIT);
-                    ++g_stream_timeout_count;
-                    disc_reason = STREAM_DISC_WRITE_STALL;
-                    to_write = 0;  // force inner loop exit
-                    // Signal outer loop to exit too by faking disconnect.
-                    client.stop();
-                    break;
-                }
-                delay(1);
-            } else {
-                stall_count = 0;
-                p += n;
-                to_write -= n;
-                g_stream_tx_bytes += (uint32_t)n;
-            }
-            yield();
-        }
-        vRingbufferReturnItem(g_ringbuf, (void*)chunk);
-        yield();
     }
-
-    // ----------------------------------------------------------------
-    // Session cleanup
-    // ----------------------------------------------------------------
-    // Resolve final disconnect reason before clearing the stop flag.
-    if (g_stream_stop_requested && disc_reason == STREAM_DISC_CLIENT_CLOSED) {
-        disc_reason = STREAM_DISC_RESTART_REQUESTED;
-    }
-    client.stop();
-    uint32_t session_end_ms = (uint32_t)millis();
-    g_stream_last_session_tx_bytes    = g_stream_tx_bytes;
-    g_stream_last_session_duration_ms = session_end_ms - g_stream_session_started_ms;
-    g_stream_last_disconnect_reason   = disc_reason;
-    g_stream_last_transport           = STREAM_TRANSPORT_HTTP;
-    g_stream_active = false;
-    g_stream_active_transport = STREAM_TRANSPORT_NONE;
-    g_stream_stop_requested = false;  // clear for next session
-    LOGI("Stream session ended: reason=%s tx_bytes=%lu duration_ms=%lu write_stalls=%lu\n",
-         streamServer_disconnectReasonName(disc_reason),
-         (unsigned long)g_stream_tx_bytes,
-         (unsigned long)g_stream_last_session_duration_ms,
-         (unsigned long)g_stream_write_stalls);
+    portEXIT_CRITICAL(&s_sessionLock);
+    return slot;
 }
-
-// ------------------------------------------------------------
-// Public stop API
-// ------------------------------------------------------------
+static bool sessionStopped(int i) {
+    portENTER_CRITICAL(&s_sessionLock);
+    bool stop=g_stream_stop_requested||s_sessions[i].stop;
+    portEXIT_CRITICAL(&s_sessionLock); return stop;
+}
+static void sessionProgress(int i, uint32_t bytes, uint64_t skipped) {
+    portENTER_CRITICAL(&s_sessionLock);
+    s_sessions[i].tx+=bytes; s_sessions[i].skipped+=(uint32_t)skipped;
+    g_stream_tx_bytes+=bytes;
+    portEXIT_CRITICAL(&s_sessionLock);
+}
+static uint16_t lagMs() {
+    portENTER_CRITICAL(&s_sessionLock); uint16_t n=s_lagMs; portEXIT_CRITICAL(&s_sessionLock); return n;
+}
+bool streamServer_setLatency(uint16_t ms) {
+    if(ms!=80 && ms!=170 && ms!=500) return false;
+    portENTER_CRITICAL(&s_sessionLock); s_lagMs=ms; portEXIT_CRITICAL(&s_sessionLock); return true;
+}
+static void finishSession(int i, StreamDisconnectReason reason) {
+    portENTER_CRITICAL(&s_sessionLock);
+    Session& s=s_sessions[i];
+    g_stream_last_session_tx_bytes=s.tx;
+    g_stream_last_session_duration_ms=millis()-s.started;
+    g_stream_last_transport=s.transport;
+    g_stream_last_disconnect_reason=reason;
+    if(s.transport==STREAM_TRANSPORT_RTSP) {
+        g_rtsp_last_session_tx_bytes=s.tx; g_rtsp_last_session_duration_ms=g_stream_last_session_duration_ms;
+        g_rtsp_last_disconnect_reason=reason; g_rtsp_streaming=false;
+    }
+    if(reason==STREAM_DISC_WRITE_STALL) {++g_stream_write_stalls; ++g_stream_timeout_count;}
+    if(reason==STREAM_DISC_IDLE_TIMEOUT) ++g_stream_timeout_count;
+    s=Session(); refreshActiveLocked();
+    portEXIT_CRITICAL(&s_sessionLock);
+}
+bool streamServer_disconnect(uint32_t id) {
+    portENTER_CRITICAL(&s_sessionLock);
+    bool found=false;
+    for(auto& s:s_sessions) if(s.active && (!id||s.id==id)) { s.stop=true; found=true; }
+    portEXIT_CRITICAL(&s_sessionLock); return found;
+}
+String streamServer_clientsJson() {
+    Session copy[TOTAL_SLOTS]; uint16_t latency;
+    portENTER_CRITICAL(&s_sessionLock);
+    memcpy(copy,s_sessions,sizeof(copy)); latency=s_lagMs;
+    portEXIT_CRITICAL(&s_sessionLock);
+    String out="{\"latency_ms\":"+String(latency)+",\"http_ready\":"+(s_httpReady?"true":"false")+",\"rtsp_ready\":"+(s_rtspReady?"true":"false")+",\"auth_enabled\":"+(streamAuthEnabled()?"true":"false")+",\"ws_token\":\""+(streamAuthEnabled()?String(streamAuthWsToken()):String(""))+"\",\"clients\":[";
+    bool first=true;
+    for(auto& s:copy) if(s.active) {
+        if(!first) out+=",";
+        first=false;
+        out+="{\"id\":"+String(s.id)+",\"ip\":\""+IPAddress(s.ip).toString()+"\",\"protocol\":\""+streamServer_transportName(s.transport)+"\",\"seconds\":"+String((millis()-s.started)/1000)+",\"bytes\":"+String(s.tx)+",\"skipped_samples\":"+String(s.skipped)+"}";
+    }
+    out+="]}"; return out;
+}
 bool streamServer_requestStopAndWait(uint32_t timeout_ms) {
-    if (!g_stream_active) return true;  // no active session
-    if (!g_stream_stop_requested) {
-        g_stream_stop_requested = true;
-    }
-    uint32_t start = (uint32_t)millis();
-    while (g_stream_active && ((uint32_t)millis() - start) < timeout_ms) {
-        delay(20);
-    }
+    portENTER_CRITICAL(&s_sessionLock); g_stream_stop_requested=true;
+    for(auto& s:s_sessions) if(s.active) s.stop=true;
+    portEXIT_CRITICAL(&s_sessionLock);
+    uint32_t start=millis();
+    while(g_stream_active && millis()-start<timeout_ms) delay(10);
     return !g_stream_active;
 }
-
-// Thin wrappers so WebServer can hold zero-arg function pointers.
-static void handleStream()    { handleStreamFormat(STREAM_FORMAT_DEFAULT); }
-static void handleStreamWav() { handleStreamFormat(STREAM_FORMAT_WAV);     }
-static void handleStreamPcm() { handleStreamFormat(STREAM_FORMAT_L16);     }
-
-// ------------------------------------------------------------
-// Stream server task
-// ------------------------------------------------------------
-void streamServer_taskBody(void* /*arg*/) {
-    s_stream_server.on("/stream",     HTTP_GET, handleStream);
-    s_stream_server.on("/stream.wav", HTTP_GET, handleStreamWav);
-    s_stream_server.on("/stream.pcm", HTTP_GET, handleStreamPcm);
-    s_stream_server.begin();
-    LOGI("Stream server started on :%d\n", (int)STREAM_PORT);
-
-    for (;;) {
-        s_stream_server.handleClient();
-        // Small yield — handleStream() is blocking so this tight loop only
-        // runs when no client is connected.
-        vTaskDelay(pdMS_TO_TICKS(2));
+void streamServer_resume() {
+    portENTER_CRITICAL(&s_sessionLock); g_stream_stop_requested=false; portEXIT_CRITICAL(&s_sessionLock);
+}
+// Bounded socket writes: never let a stalled reader indefinitely occupy a
+// worker. A partial write is fatal after the deadline, rather than corrupting
+// a WAV or RTP/WebSocket frame. No shared ring buffer is held during writes.
+static bool writeBounded(WiFiClient& c,const uint8_t* p,size_t n,int slot=-1) {
+    uint32_t start=millis();
+    while(n && c.connected() && millis()-start<350) {
+        if(slot>=0 && sessionStopped(slot)) return false;
+        int sent=send(c.fd(),p,n,MSG_DONTWAIT);
+        if(sent>0) { p+=sent; n-=sent; }
+        else if(sent<0 && errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR && errno!=ENOMEM) return false;
+        else delay(2);
     }
+    return n==0;
+}
+static bool writeText(WiFiClient& c,const String& s,int slot=-1) {return writeBounded(c,(const uint8_t*)s.c_str(),s.length(),slot);}
+static void respond(WiFiClient& c,const char* status,const char* extra="") {
+    writeText(c,String("HTTP/1.1 ")+status+"\r\n"+extra+"Content-Length: 0\r\nConnection: close\r\n\r\n"); c.stop();
+}
+static String rtsp_extractHeader(const char* req,const char* name);
+static void makeWav(uint8_t* h,uint32_t rate) {
+    const uint8_t base[44]={'R','I','F','F',255,255,255,255,'W','A','V','E','f','m','t',' ',16,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,2,0,16,0,'d','a','t','a',255,255,255,255};
+    memcpy(h,base,44);
+    uint32_t bytes=rate*2;
+    for(int i=0;i<4;i++){h[24+i]=(uint8_t)(rate>>(8*i));h[28+i]=(uint8_t)(bytes>>(8*i));}
+}
+struct HttpJob { WiFiClient client; int slot; bool wav; bool ws; bool raw; };
+static void httpWorker(void* arg) {
+    HttpJob* job=(HttpJob*)arg; WiFiClient client=job->client; int slot=job->slot;
+    bool wav=job->wav, ws=job->ws, raw=job->raw; delete job;
+    StreamDisconnectReason reason=STREAM_DISC_CLIENT_CLOSED;
+    uint64_t cursor=audioPipeline_liveCursor();
+    uint32_t lastAudio=millis();
+    int16_t pcm[256];
+    bool ok=true;
+    if(wav) {uint8_t hdr[44];makeWav(hdr,audioPipeline_getActiveSampleRateHz());ok=writeBounded(client,hdr,sizeof(hdr),slot);}
+    while(ok && client.connected() && !sessionStopped(slot)) {
+        if(WiFi.status()!=WL_CONNECTED) {reason=STREAM_DISC_WIFI_LOST;break;}
+        // Browser WebSocket is receive-only; a client control frame terminates it.
+        if(ws && client.available()) break;
+        uint64_t skipped=0; size_t n=audioPipeline_read(cursor,pcm,256,lagMs(),skipped);
+        if(!n) {
+            if(millis()-lastAudio>3000) {reason=STREAM_DISC_IDLE_TIMEOUT;break;}
+            delay(3);continue;
+        }
+        lastAudio=millis(); size_t bytes=n*2;
+        if(raw) for(size_t i=0;i<n;++i){uint16_t v=pcm[i];pcm[i]=(int16_t)((v<<8)|(v>>8));}
+        if(ws) {
+            uint8_t h[4]={0x82,126,(uint8_t)(bytes>>8),(uint8_t)bytes};
+            if(bytes<126){h[1]=(uint8_t)bytes;ok=writeBounded(client,h,2,slot);}
+            else ok=writeBounded(client,h,4,slot);
+        }
+        if(ok) ok=writeBounded(client,(const uint8_t*)pcm,bytes,slot);
+        if(ok) sessionProgress(slot,bytes,skipped);
+        else {reason=STREAM_DISC_WRITE_STALL;break;}
+        delay(1);
+    }
+    if(sessionStopped(slot)) reason=STREAM_DISC_RESTART_REQUESTED;
+    client.stop();finishSession(slot,reason);vTaskDelete(nullptr);
+}
+static void acceptHttp(WiFiClient& c) {
+    // Limit request headers and time spent on a slow client.
+    char req[2048];size_t n=0;uint32_t start=millis();
+    while(c.connected() && millis()-start<500 && n<sizeof(req)-1) {
+        int b=c.read();if(b<0){delay(2);continue;}req[n++]=(char)b;
+        if(n>=4 && memcmp(req+n-4,"\r\n\r\n",4)==0) break;
+    }
+    req[n]=0;
+    if(n<4 || memcmp(req+n-4,"\r\n\r\n",4)!=0){respond(c,"408 Request Timeout");return;}
+    char path[128]={};
+    if(sscanf(req,"GET %127s",path)!=1){respond(c,"400 Bad Request");return;}
+    String url(path);bool ws=url=="/ws"||url.startsWith("/ws?token=");
+    bool wav=url=="/stream.wav"||(url=="/stream"&&STREAM_WAV_ENABLE);
+    bool raw=url=="/stream.pcm"||(url=="/stream"&&!STREAM_WAV_ENABLE);
+    if(!ws&&!wav&&!raw){respond(c,"404 Not Found");return;}
+    bool auth=streamAuthHeader(rtsp_extractHeader(req,"Authorization"));
+    if(ws && streamAuthEnabled()) auth=auth||url==String("/ws?token=")+streamAuthWsToken();
+    if(!auth){respond(c,"401 Unauthorized","WWW-Authenticate: Basic realm=\"ESP32 microphone\"\r\n");return;}
+    String response;
+    if(ws) {
+        String key=rtsp_extractHeader(req,"Sec-WebSocket-Key");
+        String upgrade=rtsp_extractHeader(req,"Upgrade");upgrade.toLowerCase();
+        if(key.length()!=24 || upgrade!="websocket"){respond(c,"400 Bad Request");return;}
+        String joined=key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";uint8_t digest[20];
+        mbedtls_sha1_ret((const uint8_t*)joined.c_str(),joined.length(),digest);
+        response="HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+streamAuthBase64(digest,sizeof(digest))+"\r\n\r\n";
+    } else {
+        String type=wav?String("audio/wav"):String("audio/L16; rate=")+audioPipeline_getActiveSampleRateHz()+"; channels=1";
+        response="HTTP/1.1 200 OK\r\nContent-Type: "+type+"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+    }
+    int slot=claimSession(ws?STREAM_TRANSPORT_WS:STREAM_TRANSPORT_HTTP,c.remoteIP());
+    if(slot<0){respond(c,"503 Service Unavailable","Retry-After: 1\r\n");return;}
+    c.setNoDelay(true);
+    if(!writeText(c,response,slot)){c.stop();finishSession(slot,STREAM_DISC_WRITE_STALL);return;}
+    HttpJob* job=new(std::nothrow) HttpJob{c,slot,wav,ws,raw};
+    if(!job || xTaskCreatePinnedToCore(httpWorker,"http_audio",4096,job,4,nullptr,STREAM_TASK_CORE)!=pdPASS) {
+        delete job;c.stop();finishSession(slot,STREAM_DISC_AUDIO_UNAVAILABLE);
+    }
+}
+void streamServer_taskBody(void*) {
+    s_stream_server.begin();s_stream_server.setNoDelay(true);s_httpReady=true;
+    LOGI("HTTP/WS listener started on :%d\n",STREAM_PORT);
+    for(;;) {WiFiClient c=s_stream_server.available();if(c)acceptHttp(c);delay(5);}
 }
 
 // ------------------------------------------------------------
@@ -424,22 +416,8 @@ void streamServer_taskBody(void* /*arg*/) {
 // ------------------------------------------------------------
 
 // Write exactly `len` bytes; retry on partial writes.  Returns false on failure.
-static bool rtsp_writeAll(WiFiClient& client, const uint8_t* buf, size_t len) {
-    int stalls = 0;
-    while (len > 0 && client.connected()) {
-        size_t n = client.write(buf, len);
-        if (n == 0) {
-            if (++stalls >= RTSP_WRITE_STALL_LIMIT) return false;
-            delay(1);
-        } else {
-            stalls = 0;
-            buf += n;
-            len -= n;
-            g_stream_tx_bytes += (uint32_t)n;
-        }
-        yield();
-    }
-    return (len == 0);
+static bool rtsp_writeAll(WiFiClient& client,const uint8_t* buf,size_t len) {
+    return writeBounded(client,buf,len,HTTP_SLOTS);
 }
 
 static bool rtsp_headerNameMatches(const char* p, const char* name) {
@@ -589,6 +567,11 @@ static bool rtsp_handleRequest(WiFiClient& client,
     String method = rtsp_extractMethod(req);
     LOGI("RTSP request: %s CSeq=%s\n", method.c_str(), cseq.c_str());
 
+    if(!streamAuthHeader(rtsp_extractHeader(req,"Authorization"))) {
+        client.print("RTSP/1.0 401 Unauthorized\r\nCSeq: "+cseq+"\r\nWWW-Authenticate: Basic realm=\"ESP32 microphone\"\r\n\r\n");
+        return true;
+    }
+
     if (strncmp(req, "OPTIONS", 7) == 0) {
         client.print("RTSP/1.0 200 OK\r\n");
         client.print("CSeq: "); client.print(cseq); client.print("\r\n");
@@ -662,10 +645,6 @@ static bool rtsp_handleRequest(WiFiClient& client,
         client.print("/audio/track1;seq=0;rtptime=0\r\n\r\n");
         playing = true;
         g_rtsp_streaming = true;
-        size_t drained = drainQueuedAudioBytes();
-        if (drained > 0) {
-            LOGI("RTSP: drained %u stale bytes before PLAY\n", (unsigned)drained);
-        }
         LOGI("RTSP PLAY: client=%s session=%s\n",
              client.remoteIP().toString().c_str(), sessionId.c_str());
 
@@ -704,6 +683,7 @@ void streamServer_rtspTaskBody(void* /*arg*/) {
 
     s_rtsp_server.begin();
     s_rtsp_server.setNoDelay(true);
+    s_rtspReady=true;
     LOGI("RTSP server started on :%d\n", (int)RTSP_PORT);
 
     // Per-client RTSP parse buffer
@@ -719,33 +699,13 @@ void streamServer_rtspTaskBody(void* /*arg*/) {
             continue;
         }
 
-        // Single-client gate: if HTTP stream or another RTSP session is
-        // already active, politely refuse by closing immediately.
-        if (g_stream_active) {
-            LOGW("RTSP: client rejected (stream already active)\n");
-            client.stop();
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
-        }
-
-        if (!g_rb_ok) {
-            LOGW("RTSP: ring buffer not ready, dropping client\n");
-            client.stop();
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
-        }
-
-        // --------------------------------------------------------
-        // Session setup
-        // --------------------------------------------------------
+        int slot=claimSession(STREAM_TRANSPORT_RTSP,client.remoteIP());
+        if(slot<0){client.stop();delay(10);continue;}
         client.setNoDelay(true);
-        ++g_rtsp_connect_count;
-        ++g_stream_connect_count;
-        g_stream_active = true;
-        g_stream_active_transport = STREAM_TRANSPORT_RTSP;
-        g_stream_tx_bytes = 0;
-        g_stream_write_stalls = 0;
-        g_stream_session_started_ms = (uint32_t)millis();
+        uint64_t cursor=audioPipeline_liveCursor();
+        uint32_t lastAudio=millis();
+        StreamDisconnectReason reason=STREAM_DISC_CLIENT_CLOSED;
+        int16_t pcm[256];
 
         char deviceIp[16] = "";
         {
@@ -772,13 +732,13 @@ void streamServer_rtspTaskBody(void* /*arg*/) {
         // Session loop: interleave RTSP control parsing + RTP audio
         // --------------------------------------------------------
         bool sessionOk = true;
-        int idle_count = 0;
 
-        while (sessionOk && client.connected() && !g_stream_stop_requested) {
+
+        while (sessionOk && client.connected() && !sessionStopped(slot)) {
             // Wi-Fi loss check
             if (WiFi.status() != WL_CONNECTED) {
                 LOGW("RTSP: Wi-Fi lost mid-session\n");
-                g_stream_last_disconnect_reason = STREAM_DISC_WIFI_LOST;
+                reason = STREAM_DISC_WIFI_LOST;
                 break;
             }
 
@@ -813,8 +773,10 @@ void streamServer_rtspTaskBody(void* /*arg*/) {
             char* endHdr = strstr((char*)parseBuf, "\r\n\r\n");
             if (endHdr) {
                 *endHdr = '\0';
+                bool wasPlaying=playing;
                 sessionOk = rtsp_handleRequest(client, (const char*)parseBuf,
                                                deviceIp, sessionId, playing);
+                if(playing&&!wasPlaying){cursor=audioPipeline_liveCursor();lastAudio=millis();}
                 // Consume the header from the buffer.
                 int consumed = (int)(endHdr - (char*)parseBuf) + 4;
                 if (consumed < parseBufPos) {
@@ -836,81 +798,32 @@ void streamServer_rtspTaskBody(void* /*arg*/) {
             if (!playing &&
                 ((uint32_t)millis() - lastActivity) > (uint32_t)RTSP_SETUP_TIMEOUT_MS) {
                 LOGW("RTSP: inactivity timeout before PLAY\n");
-                g_stream_last_disconnect_reason = STREAM_DISC_IDLE_TIMEOUT;
+                reason = STREAM_DISC_IDLE_TIMEOUT;
                 break;
             }
 
             // ---- RTP audio (only when client sent PLAY) ----
             if (!playing || !g_rb_ok) {
-                yield();
+                delay(5);
                 continue;
             }
 
-            size_t item_size = 0;
-            int16_t* chunk = (int16_t*)xRingbufferReceive(
-                g_ringbuf, &item_size, pdMS_TO_TICKS(1000));
-
-            if (!chunk) {
-                ++idle_count;
-                if (idle_count >= RTSP_IDLE_TIMEOUT_COUNT) {
-                    LOGW("RTSP: idle timeout (%d s), closing client\n",
-                         (int)RTSP_IDLE_TIMEOUT_COUNT);
-                    ++g_stream_timeout_count;
-                    g_stream_last_disconnect_reason = STREAM_DISC_IDLE_TIMEOUT;
-                    sessionOk = false;
-                }
-                yield();
-                continue;
+            uint64_t skipped=0;
+            size_t frames=audioPipeline_read(cursor,pcm,256,lagMs(),skipped);
+            if(!frames){if(millis()-lastAudio>3000){reason=STREAM_DISC_IDLE_TIMEOUT;break;}delay(3);continue;}
+            lastAudio=millis();
+            // The RTP timestamp advances over discarded stale samples.
+            rtpTimestamp+=(uint32_t)skipped;
+            if(!rtsp_sendRtpPacket(client,pcm,frames,rtpSeqno,rtpTimestamp,rtpSSRC)){
+                reason=STREAM_DISC_WRITE_STALL;break;
             }
-            idle_count = 0;
-
-            size_t frames = item_size / sizeof(int16_t);
-            audioPipeline_applyHPF(chunk, frames);
-
-            bool writeOk = rtsp_sendRtpPacket(client, chunk, frames,
-                                               rtpSeqno, rtpTimestamp, rtpSSRC);
-            vRingbufferReturnItem(g_ringbuf, (void*)chunk);
-
-            if (!writeOk) {
-                LOGW("RTSP: write failed, closing client\n");
-                ++g_stream_write_stalls;
-                g_stream_last_disconnect_reason = STREAM_DISC_WRITE_STALL;
-                sessionOk = false;
-            }
-            yield();
+            sessionProgress(slot,(uint32_t)(frames*2),skipped);
+            delay(1);
         }
-
-        // --------------------------------------------------------
-        // Session cleanup
-        // --------------------------------------------------------
-        if (g_stream_stop_requested &&
-            g_stream_last_disconnect_reason == STREAM_DISC_NONE) {
-            g_stream_last_disconnect_reason = STREAM_DISC_RESTART_REQUESTED;
-        } else if (!client.connected() &&
-                   g_stream_last_disconnect_reason == STREAM_DISC_NONE) {
-            g_stream_last_disconnect_reason = STREAM_DISC_CLIENT_CLOSED;
-        }
-
+        if(sessionStopped(slot)) reason=STREAM_DISC_RESTART_REQUESTED;
         client.stop();
-        playing = false;
-        g_rtsp_streaming = false;
-
-        uint32_t session_end_ms = (uint32_t)millis();
-        g_stream_last_session_tx_bytes    = g_stream_tx_bytes;
-        g_stream_last_session_duration_ms = session_end_ms - g_stream_session_started_ms;
-        g_rtsp_last_session_tx_bytes      = g_stream_tx_bytes;
-        g_rtsp_last_session_duration_ms   = session_end_ms - g_stream_session_started_ms;
-        g_rtsp_last_disconnect_reason     = g_stream_last_disconnect_reason;
-        g_stream_last_transport           = STREAM_TRANSPORT_RTSP;
-        g_stream_active = false;
-        g_stream_active_transport = STREAM_TRANSPORT_NONE;
-        g_stream_stop_requested = false;
-
-        LOGI("RTSP session ended: client=%s reason=%s tx_bytes=%lu duration_ms=%lu\n",
-             clientIp.c_str(),
-             streamServer_disconnectReasonName(g_stream_last_disconnect_reason),
-             (unsigned long)g_stream_tx_bytes,
-             (unsigned long)g_stream_last_session_duration_ms);
+        finishSession(slot,reason);
+        LOGI("RTSP session ended: client=%s reason=%s\n",clientIp.c_str(),streamServer_disconnectReasonName(reason));
 
         vTaskDelay(pdMS_TO_TICKS(10));
     }

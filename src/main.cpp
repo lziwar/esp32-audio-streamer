@@ -16,11 +16,14 @@
 #include "AudioPipeline.h"
 #include "Scheduler.h"
 #include "StreamServer.h"
+#include "StreamAuth.h"
+#include "StickDisplay.h"
 #include "RuntimeSettings.h"
 #include "NetworkManager.h"
 #include "LogBuffer.h"
 #include "HttpControl.h"
 #include "WebUI_gz.h"
+#include "MonitorUI_gz.h"
 
 // ------------------------------------------------------------
 // Logging (compile-time): -D LOG_LEVEL=1/2/3
@@ -114,6 +117,7 @@ static void startNormalServicesOnce() {
 
     scheduler_maybeSyncNtp();
 
+#if !defined(M5STICKC_PLUS_PDM) || !M5STICKC_PLUS_PDM
     time_t now = time(nullptr);
     if (scheduler_timeIsValid()) {
         scheduler_ensureSchedule(now);
@@ -138,6 +142,9 @@ static void startNormalServicesOnce() {
         LOGW("[NTP] Time invalid after STA connect; will retry in loop (no sleep decisions yet)\n");
     }
 
+#else
+    LOGI("[MODE] Continuous microphone mode (scheduler disabled)\n");
+#endif
     if (!audioPipeline_init()) {
         LOGE("[I2S] init failed; /stream will 503\n");
     } else {
@@ -164,16 +171,18 @@ static bool isApOnlySetupMode() {
 }
 
 static void handleRoot() {
+    if(!streamAuthWeb(server)) return;
     // Serve the embedded gzip-compressed Web UI. In AP-only setup mode, serve
     // the lightweight onboarding page; otherwise serve the normal control UI.
     if (isApOnlySetupMode()) {
         sendGzippedHtml(WEBUI_ONBOARDING_GZ, WEBUI_ONBOARDING_GZ_LEN);
         return;
     }
-    sendGzippedHtml(WEBUI_INDEX_GZ, WEBUI_INDEX_GZ_LEN);
+    sendGzippedHtml(MONITOR_UI_GZ, MONITOR_UI_GZ_LEN);
 }
 
 static void handleWifiPage() {
+    if(!streamAuthWeb(server)) return;
     // Keep AP-only first-boot behavior focused on onboarding. Once STA is up,
     // /wifi serves the full credentials/settings management page.
     if (isApOnlySetupMode()) {
@@ -184,6 +193,7 @@ static void handleWifiPage() {
 }
 
 static void handleAudioPage() {
+    if(!streamAuthWeb(server)) return;
     if (isApOnlySetupMode()) {
         sendGzippedHtml(WEBUI_ONBOARDING_GZ, WEBUI_ONBOARDING_GZ_LEN);
         return;
@@ -192,6 +202,7 @@ static void handleAudioPage() {
 }
 
 static void handleSystemPage() {
+    if(!streamAuthWeb(server)) return;
     if (isApOnlySetupMode()) {
         sendGzippedHtml(WEBUI_ONBOARDING_GZ, WEBUI_ONBOARDING_GZ_LEN);
         return;
@@ -289,6 +300,7 @@ static void handleUptime() {
 }
 
 static void handleUptime_LegacyOnly() {
+    if(!streamAuthWeb(server)) return;
     unsigned long total = millis() / 1000UL;
     unsigned long d = total / 86400UL; total %= 86400UL;
     unsigned long h = total / 3600UL;  total %= 3600UL;
@@ -309,6 +321,7 @@ static void handleUptime_LegacyOnly() {
 }
 
 static void handleStatus() {
+    if(!streamAuthWeb(server)) return;
     time_t now = time(nullptr);
     char now_iso[24]; scheduler_formatIso8601UTC(now, now_iso, sizeof(now_iso));
     scheduler_ensureSchedule(now);
@@ -442,6 +455,7 @@ void setup() {
     delay(200);
     LOG_NL();
     logbuf_init();
+    stickDisplay_begin();
     LOGI("Booting ESP32 Audio Streamer\n");
 
     appState_init();
@@ -461,6 +475,8 @@ void setup() {
 
     // Control-plane routes (port SERVER_PORT, default 80)
     server.on("/", HTTP_GET, handleRoot);
+    server.on("/monitor", HTTP_GET, handleRoot);
+    server.on("/dashboard", HTTP_GET, [](){if(streamAuthWeb(server))sendGzippedHtml(WEBUI_INDEX_GZ, WEBUI_INDEX_GZ_LEN);});
     server.on("/wifi", HTTP_GET, handleWifiPage);
     server.on("/audio", HTTP_GET, handleAudioPage);
     server.on("/system", HTTP_GET, handleSystemPage);
@@ -484,6 +500,7 @@ void setup() {
 
 void loop() {
     server.handleClient();
+    stickDisplay_tick();
     networkManager_loop();
 
     if (networkManager_staConnected()) {
@@ -497,11 +514,13 @@ void loop() {
         scheduler_maybeSyncNtp();
     }
 
+#if !defined(M5STICKC_PLUS_PDM) || !M5STICKC_PLUS_PDM
     time_t nowt = time(nullptr);
     if (s_normal_services_started && networkManager_staConnected() && scheduler_timeIsValid()) {
         scheduler_ensureSchedule(nowt);
         scheduler_trySleepIfNight(nowt);
     }
+#endif
 
     delay(2);
 }

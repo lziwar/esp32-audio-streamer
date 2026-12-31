@@ -55,6 +55,8 @@ enum StreamTransport : uint8_t {
     STREAM_TRANSPORT_NONE = 0,  // No active session
     STREAM_TRANSPORT_HTTP,      // HTTP chunked stream (port STREAM_PORT)
     STREAM_TRANSPORT_RTSP,      // RTSP/TCP stream (port RTSP_PORT)
+    STREAM_TRANSPORT_WS,
+    STREAM_TRANSPORT_MULTIPLE,
 };
 
 // Human-readable string for a transport (never null).
@@ -168,3 +170,9 @@ uint32_t streamServer_getTaskHighWaterMark();
 // Returns the RTSP task FreeRTOS stack high-water mark in bytes.
 // Returns 0 if the task has not been created yet.
 uint32_t streamServer_getRtspTaskHighWaterMark();
+
+#include <Arduino.h>
+String streamServer_clientsJson();
+bool streamServer_disconnect(uint32_t id);
+bool streamServer_setLatency(uint16_t ms);
+void streamServer_resume();

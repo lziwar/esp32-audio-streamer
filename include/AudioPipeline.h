@@ -12,12 +12,12 @@
 // ------------------------------------------------------------
 
 struct AudioMetrics {
-    int16_t  peak_level;        // peak |sample| seen since boot
+    int16_t  peak_level;        // peak |sample| in latest block
     int16_t  peak_hold;         // peak |sample| since last call to audioPipeline_resetPeakHold()
     uint32_t clip_count;        // cumulative samples at ±32767
     bool     clipped_last_block;// true if any clip occurred in the most-recent chunk
     uint32_t i2s_error_count;   // cumulative i2s_read() failures
-    uint32_t rb_drop_count;     // cumulative xRingbufferSend() drops (ring buffer full)
+    uint32_t rb_drop_count;     // samples skipped by lagging client cursors
 };
 
 // Snapshot current metrics (thread-safe copy).
@@ -59,3 +59,6 @@ int audioPipeline_getActiveSampleRateHz();
 // Return the ring buffer capacity in bytes as configured at the last
 // audioPipeline_init() call.  Reflects any RB_CAPACITY_BYTES override.
 size_t audioPipeline_getRingBufCapacityBytes();
+
+uint64_t audioPipeline_liveCursor();
+size_t audioPipeline_read(uint64_t& cursor, int16_t* output, size_t frames, uint16_t maxLagMs, uint64_t& skipped);
